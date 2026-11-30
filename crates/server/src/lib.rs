@@ -48,6 +48,7 @@ pub fn now_ms() -> i64 {
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use queen_mq::{Config, Queen};
 
@@ -96,7 +97,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let queen = Queen::connect(Config::new(&queen_url))?;
+    let queen = connect(
+        &queen_url,
+        is_on(&std::env::var(RESOLVE_ONCE).unwrap_or_default()),
+        RESOLVE_PATIENCE,
+    )
+    .await?;
 
     // History lives in the broker's kv, beside the counters, so there is
     // nothing to configure and it is on. It stays optional because the data
@@ -442,11 +448,189 @@ pub async fn reconcile(app: &api::Shared) {
     }
 }
 
+/// The setting for [`connect`]: look Queen's name up once. Off unless it is
+/// `on`, `true` or `1`, because it is only right where Queen's address never
+/// changes.
+const RESOLVE_ONCE: &str = "GATE_QUEEN_RESOLVE_ONCE";
+
+/// How long Gate keeps trying that lookup before it falls back to looking the
+/// name up for every connection. The fallback lasts until a restart, so a short
+/// DNS problem is worth waiting out, but it must not hold up startup for long.
+const RESOLVE_PATIENCE: Duration = Duration::from_secs(5);
+const RESOLVE_RETRY: Duration = Duration::from_millis(500);
+
+fn is_on(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "on" | "true" | "1"
+    )
+}
+
+/// Connect to Queen. With `once`, its name is looked up here and that address
+/// is kept, instead of being looked up for every new connection.
+///
+/// The client starts a connection whenever a request finds none free, and each
+/// new one starts with a lookup. In a Kubernetes pod (`ndots:5`) that can be
+/// more than a dozen DNS queries, because every search domain is tried first.
+/// If DNS is slow when a burst arrives, the lookups pile up, and the connections
+/// waiting on them all open together just after it. In a local test with slow
+/// DNS (2026-11-30, 21 graphs), a burst sent about 19,000 queries and added over
+/// a thousand connections. With a single lookup at startup, it sent none and
+/// added at most 65.
+///
+/// How: the client resolves a Host override's address once, when it is built.
+/// Giving it the URL's own host and port resolves the same name once and leaves
+/// the request, Host header included, exactly as it was.
+///
+/// Only for an `http://` name. An `https://` one can be a load balancer whose
+/// address changes, and an address needs no lookup. If the name cannot be
+/// resolved in time, Gate starts anyway and looks it up for every connection.
+async fn connect(url: &str, once: bool, patience: Duration) -> queen_mq::Result<Queen> {
+    if once {
+        match named_authority(url) {
+            None => tracing::info!(
+                "{RESOLVE_ONCE} is on, but QUEEN_URL is not an http:// name, so it has no effect"
+            ),
+            Some(authority) => {
+                let (to, host) = (url.to_string(), authority.to_string());
+                // The lookup blocks, so it does not run on the async runtime. A
+                // lookup that hangs is left behind when the patience runs out.
+                let lookup = tokio::task::spawn_blocking(move || resolve(&to, &host, patience));
+                match tokio::time::timeout(patience, lookup).await {
+                    Ok(Ok(Ok(queen))) => {
+                        tracing::info!(queen = authority, "looked Queen's name up once");
+                        return Ok(queen);
+                    }
+                    Ok(Ok(Err(error))) => warn_per_connection(&error.to_string()),
+                    Ok(Err(error)) => warn_per_connection(&error.to_string()),
+                    Err(_) => warn_per_connection("the lookup took too long"),
+                }
+            }
+        }
+    }
+    Queen::connect(Config::new(url))
+}
+
+/// A client with its name already looked up, retrying until `patience` is
+/// nearly spent.
+fn resolve(url: &str, authority: &str, patience: Duration) -> queen_mq::Result<Queen> {
+    let started = std::time::Instant::now();
+    loop {
+        let queen = Config::new(url)
+            .host_header(authority)
+            .and_then(Queen::connect);
+        if queen.is_ok() || started.elapsed() + 2 * RESOLVE_RETRY > patience {
+            return queen;
+        }
+        std::thread::sleep(RESOLVE_RETRY);
+    }
+}
+
+fn warn_per_connection(error: &str) {
+    tracing::warn!(
+        %error,
+        "could not look Queen's name up at startup, so it is looked up for every connection"
+    );
+}
+
+/// The `host:port` of an `http://` URL whose host is a name rather than an
+/// address.
+fn named_authority(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("http://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    // A bracket is an IPv6 address, and an `@` is a user that does not belong in
+    // a Host header.
+    if authority.is_empty() || authority.contains(['[', '@']) {
+        return None;
+    }
+    let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
+    host.parse::<std::net::IpAddr>()
+        .is_err()
+        .then_some(authority)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
 
-    use super::{completed_minute, counter_delta, retain_active_checkpoints, until_next_minute};
+    use super::{
+        completed_minute, connect, counter_delta, is_on, named_authority,
+        retain_active_checkpoints, until_next_minute, Duration,
+    };
+
+    #[test]
+    fn only_an_explicit_on_asks_for_a_single_lookup() {
+        for value in ["on", " ON ", "true", "1"] {
+            assert!(is_on(value), "{value:?}");
+        }
+        for value in ["", "off", "0", "false", "onn"] {
+            assert!(!is_on(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_http_name_is_looked_up_once() {
+        let name = "queen-mq-v2.queen.svc.cluster.local:6632";
+        assert_eq!(named_authority(&format!("http://{name}")), Some(name));
+        assert_eq!(named_authority(&format!("http://{name}/x?y#z")), Some(name));
+        assert_eq!(named_authority("http://queen"), Some("queen"));
+        for url in [
+            "http://10.0.0.7:6632",
+            "http://10.0.0.7",
+            "http://[::1]:6632",
+            "https://queen.example:6632",
+            "http://user@queen:6632",
+            "http://",
+            "queen:6632",
+        ] {
+            assert_eq!(named_authority(url), None, "{url}");
+        }
+    }
+
+    /// Gate must start even if DNS cannot answer. `.invalid` is reserved, so it
+    /// never resolves (RFC 2606).
+    #[tokio::test]
+    async fn a_failed_lookup_does_not_stop_gate_from_starting() {
+        let patience = Duration::from_millis(50);
+        let queen = connect("http://gate-test.invalid:6632", true, patience).await;
+        assert!(queen.is_ok());
+    }
+
+    /// A single lookup changes how connections are made, and nothing else: the
+    /// request reaches the same server with the same path and the same Host.
+    #[tokio::test]
+    async fn a_single_lookup_sends_the_same_request() {
+        let seen: Arc<parking_lot::Mutex<Vec<(String, String)>>> = Default::default();
+        let recorder = seen.clone();
+        let router = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let host = req.headers()[axum::http::header::HOST]
+                .to_str()
+                .expect("a text Host header")
+                .to_string();
+            recorder.lock().push((req.uri().path().to_string(), host));
+            async { axum::Json(serde_json::json!({})) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        for once in [false, true] {
+            let url = format!("http://localhost:{port}");
+            let queen = connect(&url, once, Duration::from_secs(5))
+                .await
+                .expect("connect");
+            let _ = queen.admin().queue("q").await;
+        }
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 2, "one request each way: {seen:?}");
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(seen[1].1, format!("localhost:{port}"));
+    }
 
     #[test]
     fn a_restarted_counter_counts_from_its_new_zero() {

@@ -229,6 +229,7 @@ with no broker configured, which is green lines that verified nothing. CI sets
 | knob | default | what it is |
 |---|---|---|
 | `QUEEN_URL` | `http://localhost:6632` | the broker |
+| `GATE_QUEEN_RESOLVE_ONCE` | off | `on` looks up the name in `QUEEN_URL` once, at startup, and keeps that address, instead of looking it up for every new connection. With slow DNS, a burst can otherwise send thousands of lookups and open over a thousand connections. Turn it on where that address does not change, such as a Kubernetes Service with a ClusterIP, and restart Gate if it ever does. **Leave it off** where Queen can come back at another address (a container, a headless Service, a pod's own name), because Gate would keep the old one. It only applies to `http://` names. If the lookup fails or takes over 5 seconds, Gate starts anyway and looks the name up for every connection |
 | `GATE_KV_NAMESPACE` | `gate` | where the counters, the documents and the history live |
 | `GATE_HISTORY` | on | `off` keeps no roll-ups, refusals or Watch samples; the limiter is unaffected and Watch is refused |
 | `GATE_STAGE_BATCH` | 200 | the per-claim batch; also the divisor on the counter's traffic |
