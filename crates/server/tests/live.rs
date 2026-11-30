@@ -71,7 +71,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use gate_server::api;
+use gate_server::{address, api};
 use queen_mq::{Config, Expiry, Message, Queen, SubscriptionMode};
 use serde_json::{json, Value};
 
@@ -684,6 +684,26 @@ async fn a_flat_delete_refuses_an_ambiguous_graph_name() {
             )
             .await;
     }
+}
+
+/// Gate only follows Queen to a new address if it recognises Queen there. If it
+/// stopped recognising a Queen's `/health`, it would never follow that Queen, and
+/// nothing else would show it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a broker: set GATE_TEST_QUEEN_URL and run with --include-ignored"]
+async fn the_address_check_recognises_a_real_queen() {
+    let Some(h) = harness("address").await else {
+        return;
+    };
+    let url = &h.app.queen_url;
+    let authority = url.trim_start_matches("http://").trim_end_matches('/');
+    let addrs = tokio::net::lookup_host(authority).await.expect("look up");
+
+    let mut answers = Vec::new();
+    for addr in addrs {
+        answers.push(address::ask(authority, addr, Duration::from_secs(10)).await);
+    }
+    assert!(answers.contains(&address::Answer::Ready), "{answers:?}");
 }
 
 // ============================================================== the relay
