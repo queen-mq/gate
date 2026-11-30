@@ -448,7 +448,8 @@ queen.queue(stage.source)
      //                     .subscription_from(runtime_start - INTERIOR_SEED_SKEW)
      .batch(stage.batch)                         // default 200
      .partitions(1)                              // ONE source partition per claim — §6.4
-     .concurrency(stage.concurrency)             // default derived from node-wide rate
+                                                 // (a Watch stage: .autopilot(true))
+     .concurrency(stage.concurrency)             // from the node-wide rate; Watch: up to 4
      .auto_ack(false)                            // the relay settles inside its own txn
      .lease_seconds(30)                          // a WORK lease, not a pacing quantum
      .renew_lease(Duration::from_secs(10))
@@ -470,9 +471,15 @@ Every line of that is load-bearing and every one gets a comment in the source:
   touches one source partition row and one destination partition row. That is the txnload
   lane discipline: 64 workers acking across 16 source partitions in one transaction
   serialised to **33 txn/s with the machine 95% idle**; the same workers on disjoint
-  partitions did **603 txn/s and 23,000 items/s**.
-* **`.concurrency(n)`.** More workers than partitions is harmless (the extras find nothing and
-  park); fewer is a throughput ceiling. Default `max(4, partitions)`, declarable per node.
+  partitions did **603 txn/s and 23,000 items/s**. A Watch stage sets `.autopilot(true)` instead,
+  so the broker picks how many partitions each claim takes. Nothing there waits for a budget, and
+  Queen 2 does not have the row locks that benchmark measured. The claim still settles in one
+  transaction; if it is refused, it is cut by partition until the cause is alone
+  (`relay::handle_wide`).
+* **`.concurrency(n)`.** Each worker is one parked long-poll, and so one connection. More workers
+  than partitions is harmless (the extras find nothing and park). The default comes from the
+  node-wide rate (`plan::fitting_workers`), or is at most 4 for a Watch stage
+  (`plan::WATCH_WORKERS`). Both are declarable per node.
 * **`.wait(true)` with a 30s poll timeout.** An idle stage is a parked long-poll: no
   connection held, no query, woken by the push notifier. This is the line that turns 275,000
   polls per hour into approximately zero.
@@ -1727,7 +1734,8 @@ workers = clamp(ceil(cap_rate_per_sec / GATE_LANE_CAPACITY), 1, partitions)
 ```
 
 from the stage's tightest unconditional, unscoped budget with its `share` applied. A `whenOp`
-budget limits only the selected traffic and cannot size the whole node. For the three graphs we
+budget limits only the selected traffic and cannot size the whole node. A Watch stage has no
+budget to size from and runs at most `plan::WATCH_WORKERS` (4) workers. For the three graphs we
 run — sixteen stages, caps between 1.7 and 400 items a second — that is **one worker per
 stage**: sixteen parked polls per replica, about 1,900 pops an hour, against v1's ~275,000.
 `airbnb` is six of those sixteen, `vrbo` six and `google` four — a stage being one node on one

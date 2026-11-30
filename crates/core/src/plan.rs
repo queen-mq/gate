@@ -85,6 +85,20 @@ pub const DEFAULT_LEASE_SECONDS: i64 = 10;
 /// else; fewer PARTITIONS would cost ordering, which is not available.
 pub const LANE_CAPACITY: u32 = 1000;
 
+/// How many workers a Watch stage runs on each replica, unless the document or
+/// `GATE_STAGE_CONCURRENCY` says otherwise.
+///
+/// Every worker parks one long-poll, and over HTTP/1.1 that is one connection.
+/// Watch used to run one worker per declared partition, so with 64 partitions
+/// sixteen idle Watch graphs held 1,024 connections per replica. A Watch claim
+/// now takes several partitions at once ([`Stage::wide_claims`]), so a few
+/// workers are enough.
+///
+/// Four and not two: a claim whose reply is lost keeps its partitions until the
+/// lease lapses, and with two workers that is half of the stage. In local tests
+/// (2026-11-30) eight workers were no better than four.
+pub const WATCH_WORKERS: u32 = 4;
+
 /// The id the v1 migration gives the budget it invents for a node that declared
 /// none — a "pass-through" of a million a second, which exists only to satisfy
 /// `node-unscoped-budget` and limits nothing.
@@ -257,6 +271,15 @@ pub struct Stage {
     /// machinery and costs nothing new. Always true where the source is read by
     /// one stage.
     pub owns_unstamped: bool,
+    /// Whether one claim may take several partitions, as many as the broker
+    /// chooses. True for every stage of a Watch graph and for no other.
+    ///
+    /// Nothing in a Watch graph is charged, so a claim there never waits for a
+    /// budget. Anywhere else one refused partition would hold back the others
+    /// in its claim for as long as the handler may park (`GATE_MAX_PARK_MS`),
+    /// so a claim takes exactly one. Read from the document and never inferred
+    /// from a node without budgets.
+    pub wide_claims: bool,
     pub batch: u32,
     pub concurrency: u32,
     pub destinations: Vec<Destination>,
@@ -733,14 +756,16 @@ pub fn compile_with(doc: &GraphDoc, opts: &PlanOpts) -> Plan {
                     source_is_interior,
                     check_foreign: false,  // filled below
                     owns_unstamped: false, // filled below
+                    wide_claims: doc.watch.is_some(),
                     batch: fitting_batch(np, share, declared_batch),
                     concurrency: node_doc
                         .and_then(|n| n.concurrency)
                         .or(opts.concurrency)
                         .unwrap_or_else(|| {
                             if doc.watch.is_some() {
-                                // No ceiling bounds throughput in watch mode.
-                                partitions_hint.max(1)
+                                // No rate to size from, and a worker is a
+                                // connection even when idle.
+                                partitions_hint.clamp(1, WATCH_WORKERS)
                             } else {
                                 fitting_workers(np, share, partitions_hint, opts.lane_capacity)
                             }

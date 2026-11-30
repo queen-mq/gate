@@ -1,4 +1,5 @@
-use gate_core::{compile, needs_version_bump, validate, GraphDoc, Watch};
+use gate_core::plan::{PlanOpts, WATCH_WORKERS};
+use gate_core::{compile, compile_with, needs_version_bump, validate, GraphDoc, Watch};
 use serde_json::json;
 
 fn doc() -> GraphDoc {
@@ -75,4 +76,61 @@ fn watch_period_is_bounded_and_expiry_does_not_activate_limits() {
     );
     watching.watch = None;
     assert!(!serde_json::to_string(&watching).unwrap().contains("watch"));
+}
+
+/// Each worker is a connection even when idle, so Watch runs a few of them
+/// however many partitions the queue has, and never more than it has.
+#[test]
+fn watch_runs_a_few_workers_however_many_partitions_it_has() {
+    let workers = |partitions: u32, concurrency: Option<u32>, opts: &PlanOpts| {
+        let mut watching = doc();
+        let node = watching.nodes.get_mut("limit").unwrap();
+        node.ingress = serde_json::from_value(json!({ "partitions": partitions })).unwrap();
+        node.concurrency = concurrency;
+        compile_with(&watching, opts).stages[0].concurrency
+    };
+    let default = PlanOpts::default();
+    for partitions in [4, 16, 64, 4096] {
+        assert_eq!(workers(partitions, None, &default), WATCH_WORKERS);
+    }
+    assert_eq!(workers(3, None, &default), 3);
+    assert_eq!(workers(1, None, &default), 1);
+
+    // An explicit count still wins: the document's first, then
+    // `GATE_STAGE_CONCURRENCY`.
+    let fleet = PlanOpts {
+        concurrency: Some(32),
+        ..Default::default()
+    };
+    assert_eq!(workers(64, None, &fleet), 32);
+    assert_eq!(workers(64, Some(16), &fleet), 16);
+}
+
+/// A claim over several partitions is only safe where nothing can wait for a
+/// budget, and only a Watch graph promises that.
+#[test]
+fn only_a_watch_graph_takes_several_partitions_per_claim() {
+    let mut graph: GraphDoc = serde_json::from_value(json!({
+        "application": "test", "graph": "fan", "version": 1,
+        "watch": {"durationSeconds": 86400},
+        "nodes": {
+            "in": {"ingress": true, "budgets": [{"id": "b", "count": 10, "timeMs": 1000}]},
+            "left": {"budgets": [{"id": "b", "count": 10, "timeMs": 1000}], "egress": "left.out"},
+            "right": {"budgets": [{"id": "b", "count": 10, "timeMs": 1000}], "egress": "right.out"}
+        },
+        "paths": [{"name": "main", "nodes": ["in", ["left", "right"]]}]
+    }))
+    .unwrap();
+    let stages = compile(&graph).stages;
+    assert_eq!(stages.len(), 3);
+    assert!(stages.iter().all(|s| s.wide_claims), "{stages:?}");
+
+    graph.watch = None;
+    assert!(validate(&graph).is_empty(), "{:?}", validate(&graph));
+    assert!(compile(&graph).stages.iter().all(|s| !s.wide_claims));
+
+    // Not inferred from a node without budgets. Validation refuses this one, but
+    // a stored document that breaks a later rule keeps running.
+    graph.nodes.get_mut("in").unwrap().budgets.clear();
+    assert!(compile(&graph).stages.iter().all(|s| !s.wide_claims));
 }

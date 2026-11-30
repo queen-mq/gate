@@ -119,7 +119,7 @@ function addBudget() {
             <Field label="Maximum cost (optional)" :for="`${id}-max`" hint="Must fit the smallest limit subdivision."><input :id="`${id}-max`" :value="cost.max" type="number" min="1" step="1" class="input" @input="set('cost', optional(cost, 'max', number($event)))" /></Field>
           </template>
           <Field label="Batch size (optional)" :for="`${id}-batch`" hint="Items processed per claim. From 1 to 1000."><input :id="`${id}-batch`" :value="modelValue.batch" type="number" min="1" max="1000" step="1" class="input" placeholder="Automatic" @input="opt('batch', number($event))" /></Field>
-          <Field label="Workers per node (optional)" :for="`${id}-concurrency`" hint="Empty lets Gate choose based on the rate and partitions."><input :id="`${id}-concurrency`" :value="modelValue.concurrency" type="number" min="1" step="1" class="input" placeholder="Automatic" @input="opt('concurrency', number($event))" /></Field>
+          <Field label="Workers per node (optional)" :for="`${id}-concurrency`" :hint="watching ? 'Empty lets Gate choose: up to 4 while watching traffic.' : 'Empty lets Gate choose based on the rate and partitions.'"><input :id="`${id}-concurrency`" :value="modelValue.concurrency" type="number" min="1" step="1" class="input" placeholder="Automatic" @input="opt('concurrency', number($event))" /></Field>
         </div>
       </details>
     </section>
