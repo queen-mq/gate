@@ -100,6 +100,13 @@ investigate delivery delays.
 - A Watch stage runs at most 4 workers per replica unless its node sets
   `concurrency` or the deployment sets `GATE_STAGE_CONCURRENCY`. To use more
   workers, set `concurrency` on the node: this needs no higher graph version.
+- On Kubernetes, with a ClusterIP Service in front of Queen, set
+  `GATE_QUEEN_RESOLVE_ONCE=on`. Gate then looks up Queen's name once, at
+  startup, instead of for every new connection. Otherwise, if DNS is slow
+  during a burst, Gate can send thousands of lookups and open over a thousand
+  connections just after it. The setting is off by default, because Gate keeps
+  that address until it restarts. Leave it off where Queen's address can
+  change, such as with Docker Compose or a headless Service.
 - Queue history requires counters, enabled automatically by Watch and wizard
   templates.
 - Upgrade every Gate replica before declaring Watch targets. Older builds reject
@@ -119,7 +126,7 @@ investigate delivery delays.
 
 ### Validation
 
-- 322 Rust tests passed, including 69 integration tests against Queen 2.11.0.
+- 326 Rust tests passed, including 69 integration tests against Queen 2.11.0.
 - Watch claims over several partitions are tested against Queen for exactly-once
   delivery, order within each partition, fan-out, an item that can never pass, a
   duplicate and a lost reply. Unit tests cover when a refused claim is split.
