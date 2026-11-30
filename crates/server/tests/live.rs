@@ -419,6 +419,7 @@ type RefusalRule = Arc<parking_lot::RwLock<Option<(Option<axum::http::Method>, S
 struct FaultyBroker {
     url: String,
     refuse: RefusalRule,
+    lose: Arc<parking_lot::RwLock<Option<String>>>,
     absent: Arc<parking_lot::RwLock<Option<String>>>,
     seen: Arc<parking_lot::RwLock<Vec<String>>>,
     configurations: Arc<parking_lot::RwLock<Vec<Value>>>,
@@ -433,6 +434,12 @@ impl FaultyBroker {
     }
     fn allow(&self) {
         *self.refuse.write() = None;
+    }
+    /// Forward the next request whose path contains `marker`, then answer 502
+    /// as if its reply had been lost: the broker has already acted on it, and
+    /// the client's retry arrives second.
+    fn lose_reply(&self, marker: &str) {
+        *self.lose.write() = Some(marker.to_string());
     }
     /// Answer 404 for every path containing `marker`, which is how a broker that
     /// predates a route behaves — the one failure a version fallback exists for,
@@ -458,6 +465,7 @@ struct ProxyState {
     real: String,
     http: reqwest::Client,
     refuse: RefusalRule,
+    lose: Arc<parking_lot::RwLock<Option<String>>>,
     absent: Arc<parking_lot::RwLock<Option<String>>>,
     seen: Arc<parking_lot::RwLock<Vec<String>>>,
     configurations: Arc<parking_lot::RwLock<Vec<Value>>>,
@@ -465,6 +473,7 @@ struct ProxyState {
 
 async fn faulty_broker(real: &str) -> FaultyBroker {
     let refuse = Arc::new(parking_lot::RwLock::new(None));
+    let lose = Arc::new(parking_lot::RwLock::new(None));
     let absent = Arc::new(parking_lot::RwLock::new(None));
     let seen = Arc::new(parking_lot::RwLock::new(Vec::new()));
     let configurations = Arc::new(parking_lot::RwLock::new(Vec::new()));
@@ -472,6 +481,7 @@ async fn faulty_broker(real: &str) -> FaultyBroker {
         real: real.trim_end_matches('/').to_string(),
         http: reqwest::Client::new(),
         refuse: refuse.clone(),
+        lose: lose.clone(),
         absent: absent.clone(),
         seen: seen.clone(),
         configurations: configurations.clone(),
@@ -489,6 +499,7 @@ async fn faulty_broker(real: &str) -> FaultyBroker {
     FaultyBroker {
         url: format!("http://{addr}"),
         refuse,
+        lose,
         absent,
         seen,
         configurations,
@@ -568,6 +579,18 @@ async fn proxy(
                 .unwrap_or("application/json")
                 .to_string();
             let body = res.bytes().await.unwrap_or_default();
+            if st
+                .lose
+                .write()
+                .take_if(|marker| path.contains(marker.as_str()))
+                .is_some()
+            {
+                return (
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    "the test lost this reply",
+                )
+                    .into_response();
+            }
             (status, [(axum::http::header::CONTENT_TYPE, ct)], body).into_response()
         }
         Err(e) => (
@@ -1233,6 +1256,458 @@ async fn a_batch_poisoned_by_a_duplicate_still_settles_every_item() {
     assert!(!after.is_empty(), "the stage stopped after a QDUP recovery");
 
     h.cleanup("g").await;
+}
+
+// =========================================== one claim over several partitions
+
+/// `per` items on each of `partitions` partitions. Pushed before a graph reads
+/// the queue, they are all ready when its first claim is made.
+fn spread(queue: &str, partitions: usize, per: usize) -> Vec<queen_mq::PushItem> {
+    (0..partitions)
+        .flat_map(|p| (0..per).map(move |n| (format!("p{p}"), n)))
+        .map(|(p, n)| queen_mq::PushItem {
+            queue: queue.into(),
+            partition: Some(p.clone()),
+            payload: json!({ "p": p, "n": n }),
+            transaction_id: None,
+        })
+        .collect()
+}
+
+/// The same harness with history on, which Watch requires.
+async fn with_history(mut h: Harness) -> Harness {
+    let mut app = api::App::new(h.queen.clone(), queen_url().unwrap_or_default());
+    app.history = Some(Arc::new(gate_server::history::History::new(
+        h.queen.clone(),
+    )));
+    h.app = Arc::new(app);
+    h.base = spawn_server(h.app.clone()).await;
+    h
+}
+
+/// A Watch graph with one node, reading the application's own queue.
+fn watching(ingress: &str, egress: &str, concurrency: Option<u32>) -> Value {
+    json!({
+      "version": 1,
+      "watch": { "durationSeconds": 3600 },
+      "nodes": {
+        "n": {
+          "ingress": { "queue": ingress, "http": false },
+          "egress": egress,
+          "cost": { "path": "payload.w", "default": 1, "max": 5 },
+          "concurrency": concurrency
+        }
+      },
+      "paths": [{ "name": "main", "nodes": ["n"] }]
+    })
+}
+
+/// Every item arrived once, on the partition it was pushed to and in order.
+fn arrived_once_in_order(got: &[Message], partitions: usize, per: usize) {
+    let mut seen: std::collections::BTreeMap<&str, Vec<u64>> = Default::default();
+    for m in got {
+        let p = m.data["p"]
+            .as_str()
+            .expect("the partition it was pushed to");
+        assert_eq!(m.partition, p, "a relay must never change the partition");
+        seen.entry(p)
+            .or_default()
+            .push(m.data["n"].as_u64().expect("its place in that partition"));
+    }
+    assert_eq!(seen.len(), partitions, "{seen:?}");
+    let want: Vec<u64> = (0..per as u64).collect();
+    for (p, ns) in seen {
+        assert_eq!(ns, want, "partition {p}");
+    }
+}
+
+/// A Watch stage runs a few workers, and each claim takes as many partitions as
+/// the broker picks. One claim is still one transaction, and nothing changes
+/// inside a partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a broker: set GATE_TEST_QUEEN_URL and run with --include-ignored"]
+async fn a_watch_claim_moves_many_partitions_in_one_transaction() {
+    let Some(h) = harness("watch-wide").await else {
+        return;
+    };
+    let h = with_history(h).await;
+    const PARTITIONS: usize = 40;
+    const PER: usize = 5;
+    let ingress = format!("app.watch-wide.{}.in", h.application);
+    let out = egress_of("watch-wide", &h.application);
+    h.queen.queue(&ingress).create().await.ok();
+    h.queen
+        .queue(&ingress)
+        .push_items(spread(&ingress, PARTITIONS, PER))
+        .await
+        .expect("push");
+
+    let (status, body) = h.put_graph("g", watching(&ingress, &out, None)).await;
+    assert_eq!(status, 200, "declare: {body}");
+
+    let mut got = h
+        .drain(&out, PARTITIONS * PER, Duration::from_secs(40))
+        .await;
+    got.extend(h.drain_for(&out, Duration::from_secs(1)).await);
+    arrived_once_in_order(&got, PARTITIONS, PER);
+
+    let (_, view) = h.get_graph("g").await;
+    let stage = &view["stages"][0];
+    assert_eq!(
+        stage["concurrency"],
+        json!(gate_core::plan::WATCH_WORKERS),
+        "{view}"
+    );
+    let commits = stage["counters"]["commits"].as_u64().expect("commits");
+    assert!(
+        commits < PARTITIONS as u64,
+        "a claim per partition needs {PARTITIONS} transactions, and this took {commits}"
+    );
+    assert_eq!(stage["counters"]["splits"], json!(0), "{view}");
+
+    h.cleanup("g").await;
+}
+
+/// The same claim at a fan-out: each item of each partition reaches both
+/// branches, and each branch keeps every partition's order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a broker: set GATE_TEST_QUEEN_URL and run with --include-ignored"]
+async fn a_watch_claim_over_many_partitions_fans_out_to_every_branch() {
+    let Some(h) = harness("watch-fan").await else {
+        return;
+    };
+    let h = with_history(h).await;
+    const PARTITIONS: usize = 20;
+    const PER: usize = 3;
+    let ingress = format!("app.watch-fan.{}.in", h.application);
+    let left = egress_of("watch-fan-l", &h.application);
+    let right = egress_of("watch-fan-r", &h.application);
+    h.queen.queue(&ingress).create().await.ok();
+    h.queen
+        .queue(&ingress)
+        .push_items(spread(&ingress, PARTITIONS, PER))
+        .await
+        .expect("push");
+
+    let doc = json!({
+      "version": 1,
+      "watch": { "durationSeconds": 3600 },
+      "nodes": {
+        "src":   { "ingress": { "queue": ingress, "http": false } },
+        "left":  { "egress": left },
+        "right": { "egress": right }
+      },
+      "paths": [{ "name": "main", "nodes": ["src", ["left", "right"]] }]
+    });
+    let (status, body) = h.put_graph("g", doc).await;
+    assert_eq!(status, 200, "declare: {body}");
+
+    for branch in [&left, &right] {
+        let mut got = h
+            .drain(branch, PARTITIONS * PER, Duration::from_secs(40))
+            .await;
+        got.extend(h.drain_for(branch, Duration::from_secs(1)).await);
+        arrived_once_in_order(&got, PARTITIONS, PER);
+    }
+
+    let (_, view) = h.get_graph("g").await;
+    let src = &view["stages"][0];
+    let commits = src["counters"]["commits"].as_u64().expect("commits");
+    assert!(commits < PARTITIONS as u64, "{commits} commits: {view}");
+
+    h.cleanup("g").await;
+}
+
+/// One transaction is all or nothing, so a partition that cannot settle must be
+/// cut out of it, or it would hold back every healthy partition in its claim
+/// until the lease lapsed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a broker: set GATE_TEST_QUEEN_URL and run with --include-ignored"]
+async fn a_bad_partition_does_not_hold_back_the_rest_of_a_watch_claim() {
+    let Some(h) = harness("watch-bad").await else {
+        return;
+    };
+    let h = with_history(h).await;
+    const PARTITIONS: usize = 12;
+    let ingress = format!("app.watch-bad.{}.in", h.application);
+    let out = egress_of("watch-bad", &h.application);
+
+    // Partition p7 starts with an item that is already downstream. Plant the id
+    // the relay will derive for it before the graph exists.
+    let planted = format!("planted-{}", h.application);
+    h.queen.queue(&out).create().await.ok();
+    h.queen
+        .queue(&out)
+        .push_items(vec![queen_mq::PushItem {
+            queue: out.clone(),
+            partition: Some("p7".into()),
+            payload: json!({ "planted": true }),
+            transaction_id: Some(gate_core::derive(
+                &planted,
+                &gate_core::plan::egress_label(&h.application, "g", "main", "n"),
+            )),
+        }])
+        .await
+        .expect("plant");
+
+    let mut items = spread(&ingress, PARTITIONS, 2);
+    for item in &mut items {
+        match (item.partition.as_deref(), item.payload["n"].as_u64()) {
+            (Some("p7"), Some(0)) => item.transaction_id = Some(planted.clone()),
+            // Partition p3 starts with an item that can never be admitted.
+            (Some("p3"), Some(0)) => item.payload["w"] = json!(500),
+            _ => {}
+        }
+    }
+    h.queen.queue(&ingress).create().await.ok();
+    h.queen
+        .queue(&ingress)
+        .push_items(items)
+        .await
+        .expect("push");
+
+    // One worker, so the bad partitions share claims with healthy ones.
+    let (status, body) = h.put_graph("g", watching(&ingress, &out, Some(1))).await;
+    assert_eq!(status, 200, "declare: {body}");
+    let started = Instant::now();
+    let is_healthy = |m: &Message| !matches!(m.data["p"].as_str(), None | Some("p3") | Some("p7"));
+    let mut got: Vec<Message> = Vec::new();
+    while got.iter().filter(|m| is_healthy(m)).count() < (PARTITIONS - 2) * 2
+        && started.elapsed() < Duration::from_secs(40)
+    {
+        got.extend(h.drain(&out, 1, Duration::from_secs(1)).await);
+    }
+    let took = started.elapsed();
+    let healthy: Vec<Message> = got.iter().filter(|m| is_healthy(m)).cloned().collect();
+    arrived_once_in_order(&healthy, PARTITIONS - 2, 2);
+    assert!(
+        took < Duration::from_secs(gate_core::plan::DEFAULT_LEASE_SECONDS as u64 - 2),
+        "the healthy partitions waited {took:?}, about as long as a lease"
+    );
+
+    // And the bad ones still drain behind their first item.
+    let second = |got: &[Message], p: &str| {
+        got.iter()
+            .filter(|m| m.data["p"] == json!(p))
+            .map(|m| m.data["n"].as_u64().unwrap_or(99))
+            .collect::<Vec<_>>()
+    };
+    while (second(&got, "p3").is_empty() || second(&got, "p7").is_empty())
+        && started.elapsed() < Duration::from_secs(90)
+    {
+        got.extend(h.drain(&out, 1, Duration::from_secs(1)).await);
+    }
+    got.extend(h.drain_for(&out, Duration::from_secs(1)).await);
+    assert_eq!(second(&got, "p3"), [1], "never the inadmissible item");
+    assert_eq!(second(&got, "p7"), [1], "never a second copy");
+
+    let (_, view) = h.get_graph("g").await;
+    let counters = &view["stages"][0]["counters"];
+    for counter in ["splits", "duplicates", "deadlettered"] {
+        assert!(counters[counter].as_u64() >= Some(1), "{counter}: {view}");
+    }
+
+    h.cleanup("g").await;
+}
+
+/// The broker committed a claim, its reply was lost, and the client's own retry
+/// was refused. Nothing may move twice, and nothing is wrong with the claim, so
+/// there is nothing to cut it up for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a broker: set GATE_TEST_QUEEN_URL and run with --include-ignored"]
+async fn a_watch_claim_whose_reply_was_lost_moves_once_and_is_not_cut() {
+    let Some((h, faulty)) = faulty_harness("watch-lost").await else {
+        return;
+    };
+    let h = with_history(h).await;
+    const PARTITIONS: usize = 12;
+    let ingress = format!("app.watch-lost.{}.in", h.application);
+    let out = egress_of("watch-lost", &h.application);
+    h.queen.queue(&ingress).create().await.ok();
+    h.queen
+        .queue(&ingress)
+        .push_items(spread(&ingress, PARTITIONS, 2))
+        .await
+        .expect("push");
+
+    faulty.lose_reply("/api/v1/transaction");
+    let (status, body) = h.put_graph("g", watching(&ingress, &out, Some(1))).await;
+    assert_eq!(status, 200, "declare: {body}");
+
+    let mut got = h.drain(&out, PARTITIONS * 2, Duration::from_secs(40)).await;
+    got.extend(h.drain_for(&out, Duration::from_secs(3)).await);
+    arrived_once_in_order(&got, PARTITIONS, 2);
+    assert!(faulty.lose.read().is_none(), "no reply was lost");
+    // Without asking the broker what it still holds, the relay would read that
+    // rollback as a stuck partition and cut the claim.
+    let (_, view) = h.get_graph("g").await;
+    assert_eq!(
+        view["stages"][0]["counters"]["splits"],
+        json!(0),
+        "a claim that already moved was cut up: {view}"
+    );
+
+    h.cleanup("g").await;
+}
+
+/// What `relay::still_held` rests on: one lease covers every partition of a
+/// claim, a renewal counts the ones it still holds, a transaction lets go of
+/// exactly the partitions it settles, and renewing a lapsed lease does not bring
+/// it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a broker: set GATE_TEST_QUEEN_URL and run with --include-ignored"]
+async fn the_broker_counts_what_a_claim_still_holds() {
+    let Some(h) = harness("held").await else {
+        return;
+    };
+    let q = format!("test.held.{}", h.application);
+    h.queen.queue(&q).create().await.ok();
+    h.queen
+        .queue(&q)
+        .push_items(spread(&q, 5, 1))
+        .await
+        .expect("push");
+    let msgs = h
+        .queen
+        .queue(&q)
+        .group("g")
+        .subscription_mode(SubscriptionMode::All)
+        .batch(10)
+        .partitions(5)
+        .auto_ack(false)
+        .pop()
+        .await
+        .expect("pop");
+    assert_eq!(msgs.len(), 5, "one claim over five partitions");
+    let lease = msgs[0].lease_id.clone();
+    assert!(
+        msgs.iter().all(|m| m.lease_id == lease),
+        "one claim, one lease"
+    );
+
+    let held = || async {
+        h.queen
+            .admin()
+            .renew_lease(&lease, Some(30))
+            .await
+            .expect("renew")
+            .renewed
+    };
+    assert_eq!(held().await, 5);
+    for (settled, left) in [(0..1, 4), (1..3, 2), (3..5, 0)] {
+        h.queen
+            .transaction()
+            .ack_all(&msgs[settled])
+            .commit()
+            .await
+            .expect("settle");
+        assert_eq!(held().await, left);
+    }
+
+    let lapsed = h
+        .queen
+        .queue(&q)
+        .group("lapsed")
+        .subscription_mode(SubscriptionMode::All)
+        .batch(10)
+        .partitions(5)
+        .lease_seconds(1)
+        .auto_ack(false)
+        .pop()
+        .await
+        .expect("pop");
+    assert_eq!(lapsed.len(), 5);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let answer = h
+        .queen
+        .admin()
+        .renew_lease(&lapsed[0].lease_id, Some(30))
+        .await
+        .expect("renew");
+    assert_eq!(answer.renewed, 0, "a lapsed lease stays lapsed: {answer:?}");
+}
+
+/// How the relay tells a rollback from any other failure, and why a duplicate
+/// needs no lease check: the broker looks at the acks first, so a duplicate
+/// means the claim is still held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a broker: set GATE_TEST_QUEEN_URL and run with --include-ignored"]
+async fn the_broker_rolls_back_an_ack_it_does_not_hold() {
+    let Some(h) = harness("rollback").await else {
+        return;
+    };
+    let q = format!("test.rollback.{}.in", h.application);
+    let out = format!("test.rollback.{}.out", h.application);
+    let dup = format!("dup-{}", h.application);
+    let copy = || queen_mq::TxnPushItem {
+        queue: out.clone(),
+        partition: Some("p0".into()),
+        payload: json!({}),
+        transaction_id: Some(dup.clone()),
+        trace_id: None,
+    };
+    for queue in [&q, &out] {
+        h.queen.queue(queue).create().await.ok();
+    }
+    h.queen
+        .queue(&q)
+        .push_items(spread(&q, 1, 1))
+        .await
+        .expect("push");
+    h.queen
+        .transaction()
+        .push_item(copy())
+        .expect("stage")
+        .commit()
+        .await
+        .expect("plant");
+    let msgs = h
+        .queen
+        .queue(&q)
+        .group("g")
+        .subscription_mode(SubscriptionMode::All)
+        .batch(10)
+        .partitions(1)
+        .auto_ack(false)
+        .pop()
+        .await
+        .expect("pop");
+    assert_eq!(msgs.len(), 1);
+
+    let settle = || async {
+        let refused = h
+            .queen
+            .transaction()
+            .ack_all(&msgs)
+            .push_item(copy())
+            .expect("stage")
+            .commit()
+            .await;
+        match refused {
+            Err(queen_mq::Error::Invalid(why)) => why,
+            other => panic!("expected a rollback, got {other:?}"),
+        }
+    };
+    // Held, and the push is a duplicate.
+    let why = settle().await;
+    assert!(why.starts_with("transaction rolled back: QDUP"), "{why}");
+    let held = h
+        .queen
+        .admin()
+        .renew_lease(&msgs[0].lease_id, Some(30))
+        .await
+        .expect("renew");
+    assert_eq!(held.renewed, 1, "a duplicate leaves the claim held");
+
+    // No longer held: the ack is what it refuses, whatever else is wrong.
+    h.queen
+        .transaction()
+        .ack_all(&msgs)
+        .commit()
+        .await
+        .expect("settle");
+    let why = settle().await;
+    assert!(why.starts_with("transaction rolled back: QTXN"), "{why}");
 }
 
 // ============================================================== the budget

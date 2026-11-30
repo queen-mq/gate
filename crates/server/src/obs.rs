@@ -48,6 +48,10 @@ pub struct StageCounters {
     /// instead. Should be zero; it is here because "should be" is not a
     /// measurement, and a recovery path nobody can see is one nobody knows ran.
     pub duplicates: AtomicU64,
+    /// Times a Watch claim over several partitions was refused and cut in half,
+    /// to get the partition responsible out of the others' way. Like
+    /// `duplicates`, it should stay near zero.
+    pub splits: AtomicU64,
     /// Messages on a shared interior queue that belong to another path: acked,
     /// never charged, never forwarded.
     pub foreign: AtomicU64,
@@ -124,6 +128,7 @@ impl StageCounters {
             "deadlettered": g(&self.deadlettered),
             "leaked": g(&self.leaked),
             "wedged": g(&self.wedged),
+            "splits": g(&self.splits),
             "costAdmitted": g(&self.cost),
             // The ratio, computed here so nobody has to remember which two
             // numbers explain a stage's throughput.

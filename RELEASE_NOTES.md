@@ -40,6 +40,13 @@ investigate delivery delays.
   shedding while observing demand for two minutes to 30 days. The observation
   timer survives redeclarations and restarts. Its deadline marks the target ready
   for review; limits become active only after an explicit configuration change.
+- **Far fewer connections in Watch.** An idle worker holds one connection to
+  Queen. A Watch stage used to start one per partition, often 64. It now starts
+  at most 4 per replica, and Queen chooses how many partitions each claim takes.
+  A claim still moves in one transaction, and each partition keeps its name and
+  order. If Queen refuses a claim, Gate separates the partition responsible so
+  the others are not held up. The new `splits` stage counter shows how often.
+  Graphs with limits are unchanged.
 - **Limit simulation.** Replay Watch samples against a candidate global allowance
   and estimate delayed items, peak and remaining backlog, and drain time without
   new arrivals. Previewing a limit leaves the running configuration unchanged.
@@ -90,6 +97,9 @@ investigate delivery delays.
   for 7 days. Refusals are the newest 250 per replica. A queue sample whose
   per-partition positions pass 4 KiB is kept without them, and that node's
   incoming estimate is shown as unknown.
+- A Watch stage runs at most 4 workers per replica unless its node sets
+  `concurrency` or the deployment sets `GATE_STAGE_CONCURRENCY`. To use more
+  workers, set `concurrency` on the node: this needs no higher graph version.
 - Queue history requires counters, enabled automatically by Watch and wizard
   templates.
 - Upgrade every Gate replica before declaring Watch targets. Older builds reject
@@ -109,7 +119,10 @@ investigate delivery delays.
 
 ### Validation
 
-- 274 Rust tests passed, including 60 integration tests against Queen.
+- 322 Rust tests passed, including 69 integration tests against Queen 2.11.0.
+- Watch claims over several partitions are tested against Queen for exactly-once
+  delivery, order within each partition, fan-out, an item that can never pass, a
+  duplicate and a lost reply. Unit tests cover when a refused claim is split.
 - Queen integration tests verify the 2-day retention settings on creation and
   redeclaration, the bound on an egress without retention, and that every other
   application-owned queue setting is preserved.
@@ -121,7 +134,7 @@ investigate delivery delays.
   The prompt's four reference documents also pass Gate validation, with checks on
   effective windows, weighted units, capacity shares and routing. These checks
   validate examples and adapters, not a live model's interpretation of requirements.
-- 24 UI tests passed, along with frontend and backend builds and Clippy checks.
+- 32 UI tests passed, along with frontend and backend builds and Clippy checks.
 - Browser checks covered creation from a template, cloning, integration examples,
   simulation, diagnosis links, history charts and the mobile layout.
 - AI browser checks use simulated provider responses; a live provider request

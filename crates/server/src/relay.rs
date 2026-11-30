@@ -25,10 +25,14 @@
 //! **The lane discipline, measured.** 64 workers acking across 16 source
 //! partitions in one transaction serialised to **33 txn/s with the machine 95%
 //! idle**; the same workers on disjoint partitions did **603 txn/s and 23,000
-//! items/s**. That is why `.partitions(1)` is on the consumer and why every push
-//! goes to the SAME-NAMED partition on the destination: one claim touches one
-//! source partition and one destination partition, and concurrent claims touch
-//! different ones. It is a design constraint, not an optimisation.
+//! items/s**. That is why every push goes to the SAME-NAMED partition on the
+//! destination, and why a stage with budgets takes `.partitions(1)`: one claim
+//! touches one source partition and one destination partition, and concurrent
+//! claims touch different ones. That bench ran on Queen 1, whose row locks Queen
+//! 2 does not have. What still holds there is the budget: a refused item parks
+//! its claim, and everything else in that claim would wait with it. A Watch
+//! stage has no budget, so its claims may take several partitions
+//! (`Stage::wide_claims`, [`handle_wide`]).
 //!
 //! # The scheduler is the broker
 //!
@@ -201,8 +205,13 @@ const WEDGE_ESCALATE_AFTER: u64 = 5;
 /// Every line of the builder below is load-bearing:
 ///
 /// * **no `.partition()`** — the wildcard pop is the scheduler (module doc);
-/// * **`.partitions(1)`** — one source partition per claim, which is the lane
-///   discipline the 33-vs-603 txn/s measurement bought;
+/// * **`.partitions(1)`**, or on a Watch stage **`.autopilot(true)`** — one
+///   source partition per claim, unless nothing in the graph can wait for a
+///   budget (`Stage::wide_claims`). Then the broker picks how many each claim
+///   takes, from how much is ready and how many workers are waiting, and a few
+///   workers do what one per partition did. `autopilot(true)` is explicit so
+///   that `QUEEN_SDK_POP_AUTOPILOT=off` cannot turn these few workers back
+///   into one partition each;
 /// * **the subscription seed** — two rules, decided by
 ///   `Stage::source_is_interior` and by nothing else:
 ///   * an INGRESS source (user-owned or the Gate-owned HTTP door) gets
@@ -259,9 +268,13 @@ pub fn spawn(
         } else {
             subscribe.subscription_mode(SubscriptionMode::All)
         };
+        let subscribe = subscribe.batch(st.stage.batch as i32);
+        let subscribe = if st.stage.wide_claims {
+            subscribe.autopilot(true)
+        } else {
+            subscribe.partitions(1)
+        };
         let res = subscribe
-            .batch(st.stage.batch as i32)
-            .partitions(1)
             .concurrency(st.stage.concurrency as usize)
             .auto_ack(false)
             .lease_seconds(k.lease_seconds)
@@ -370,16 +383,189 @@ enum Kind {
     Work,
 }
 
+/// One source partition's share of a claim, in offset order, with what each
+/// message is. Never empty.
+struct Lane {
+    msgs: Vec<Message>,
+    kinds: Vec<Kind>,
+}
+
+impl Lane {
+    fn has_poison(&self) -> bool {
+        self.kinds.iter().any(|k| matches!(k, Kind::Poison(_)))
+    }
+}
+
+/// Split a claim by source partition, keeping each one's offset order.
+fn lanes(st: &StageRuntime, msgs: Vec<Message>) -> Vec<Lane> {
+    let mut lanes: Vec<Lane> = Vec::new();
+    for m in msgs {
+        let kind = classify(st, &m);
+        // Newest first: a partition's messages normally arrive together.
+        match lanes
+            .iter_mut()
+            .rev()
+            .find(|lane| lane.msgs[0].partition_id == m.partition_id)
+        {
+            Some(lane) => {
+                lane.msgs.push(m);
+                lane.kinds.push(kind);
+            }
+            None => lanes.push(Lane {
+                msgs: vec![m],
+                kinds: vec![kind],
+            }),
+        }
+    }
+    lanes
+}
+
 async fn handle(ctx: &Ctx, msgs: Vec<Message>) {
-    let st = &ctx.st;
-    st.counters
+    ctx.st
+        .counters
         .popped
         .fetch_add(msgs.len() as u64, Ordering::Relaxed);
-    if msgs.is_empty() {
+    let lanes = lanes(&ctx.st, msgs);
+    if ctx.st.stage.wide_claims && lanes.len() > 1 {
+        handle_wide(ctx, lanes).await;
         return;
     }
+    for lane in &lanes {
+        handle_lane(ctx, lane).await;
+    }
+}
 
-    let kinds: Vec<Kind> = msgs.iter().map(|m| classify(st, m)).collect();
+/// Settle a Watch claim over several partitions, normally in ONE transaction.
+///
+/// That one transaction is all or nothing, so a partition the broker will not
+/// settle refuses every other partition with it. A refusal is therefore cut in
+/// half by partition until the cause is alone, and [`handle_lane`] settles that
+/// one as it would any other claim. Only a refusal that a smaller transaction
+/// can get past is cut:
+///
+/// * **an item that can never be admitted** — its whole partition is set aside
+///   first and settled last, because its nack cannot share a transaction with
+///   the other partitions' acks;
+/// * **a duplicate, or a request the broker can never accept** (HTTP 400, 413
+///   or 422) — cut. The broker checks the acks first, so a duplicate means the
+///   claim is still held. Queen 2 even names its partition, but only in text,
+///   and cutting does not depend on the wording;
+/// * **any other rollback** — ask how many partitions the claim still holds
+///   ([`still_held`]). If this piece is gone, an earlier attempt moved it and
+///   only the reply was lost, or its lease lapsed; either way there is nothing
+///   to cut. If it is still held, one partition is stuck, and only a cut frees
+///   the others. Both halves of this rule were measured in local tests
+///   (2026-11-30): always cutting took p95 to 22 s with two workers and one
+///   reply in five lost, and never cutting left healthy partitions waiting
+///   20–30 s behind a stuck one;
+/// * **anything else** (a timeout, a dead connection, a 5xx, or a 401, 403, 408
+///   or 429) — stop. The outcome is unknown, or has nothing to do with what was
+///   sent, so cutting would only multiply the calls. What was not settled comes
+///   back when the lease lapses.
+async fn handle_wide(ctx: &Ctx, lanes: Vec<Lane>) {
+    let st = &ctx.st;
+    // One claim is one lease, however many partitions it covers.
+    let lease = lanes[0].msgs[0].lease_id.clone();
+    let (alone, together): (Vec<Lane>, Vec<Lane>) = lanes.into_iter().partition(Lane::has_poison);
+    // How many partitions this claim should still hold. It can be off when a
+    // partition is lost or left unsettled. Too low costs extra cuts; too high
+    // can leave a piece to its lease. Neither loses or repeats a message.
+    let mut held = alone.len() + together.len();
+    let mut pieces = vec![together];
+    while let Some(mut piece) = pieces.pop() {
+        if piece.len() < 2 {
+            for lane in &piece {
+                handle_lane(ctx, lane).await;
+                held = held.saturating_sub(1);
+            }
+            continue;
+        }
+        let items: Vec<(&Message, &Kind)> = piece
+            .iter()
+            .flat_map(|lane| lane.msgs.iter().zip(&lane.kinds))
+            .collect();
+        let work = items
+            .iter()
+            .filter(|(_, kind)| matches!(kind, Kind::Work))
+            .count();
+        match stage_and_commit(ctx, &items, work).await {
+            Settled::Committed => {
+                held = held.saturating_sub(piece.len());
+                continue;
+            }
+            Settled::Duplicate => {}
+            Settled::Failed { why, cause } => match cause {
+                Cause::Refused => {}
+                Cause::RolledBack => match still_held(ctx, &lease).await {
+                    None => return leave_to_the_lease(ctx, &piece, &why),
+                    Some(0) => {
+                        tracing::warn!(
+                            stage = %st.key(), error = %why, partitions = piece.len(),
+                            "the broker rolled this claim back and no longer holds any of it: it \
+                             has already moved, or it will come back"
+                        );
+                        st.counters.released.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    Some(now) if now + piece.len() <= held => {
+                        tracing::warn!(
+                            stage = %st.key(), error = %why, partitions = piece.len(),
+                            "the broker no longer holds these partitions for this claim: they \
+                             have already moved, or they will come back; settling the rest"
+                        );
+                        held = now;
+                        continue;
+                    }
+                    Some(_) => {}
+                },
+                Cause::Elsewhere => return leave_to_the_lease(ctx, &piece, &why),
+            },
+        }
+        st.counters.splits.fetch_add(1, Ordering::Relaxed);
+        let rest = piece.split_off(piece.len() / 2);
+        pieces.push(rest);
+        pieces.push(piece);
+    }
+    for lane in &alone {
+        handle_lane(ctx, lane).await;
+    }
+}
+
+/// Stop settling a claim. Whatever it still holds comes back when its lease
+/// lapses.
+fn leave_to_the_lease(ctx: &Ctx, piece: &[Lane], why: &str) {
+    note_failed_settle(ctx, &piece[0].msgs, why);
+    ctx.st.counters.released.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many partitions this claim still holds, or `None` if the broker could
+/// not be asked.
+///
+/// Renewing the lease is how to ask: the answer counts the partitions that were
+/// extended, and a partition that was settled or whose lease lapsed is not among
+/// them. `the_broker_counts_what_a_claim_still_holds` pins that.
+async fn still_held(ctx: &Ctx, lease: &str) -> Option<usize> {
+    match ctx
+        .queen
+        .admin()
+        .renew_lease(lease, Some(knobs().lease_seconds))
+        .await
+    {
+        Ok(answer) => Some(usize::try_from(answer.renewed).unwrap_or(0)),
+        Err(error) => {
+            tracing::warn!(
+                stage = %ctx.st.key(), %error,
+                "could not ask the broker what this claim still holds"
+            );
+            None
+        }
+    }
+}
+
+/// Settle one partition's share of a claim.
+async fn handle_lane(ctx: &Ctx, lane: &Lane) {
+    let st = &ctx.st;
+    let Lane { msgs, kinds } = lane;
 
     // A poison message at the HEAD is nacked on its own, because a nack and an
     // ack in one transaction contradict each other: the nack releases the lease
@@ -927,7 +1113,8 @@ async fn settle(ctx: &Ctx, window: &[Message], kinds: &[Kind], admitted: usize, 
         .take(admitted)
         .collect();
 
-    match stage_and_commit(ctx, prefix, kinds, admitted).await {
+    let items: Vec<(&Message, &Kind)> = prefix.iter().zip(kinds).collect();
+    match stage_and_commit(ctx, &items, admitted).await {
         Settled::Committed => {}
         // A duplicate transaction id is a soft verdict for a plain push and a
         // HARD one inside a transaction: it rolls the whole bundle back
@@ -945,7 +1132,7 @@ async fn settle(ctx: &Ctx, window: &[Message], kinds: &[Kind], admitted: usize, 
         // Nothing was settled and nothing was pushed, but the budget WAS spent.
         // Give it back before returning, or a broker that refuses transactions
         // for a minute silently eats a minute of ceiling.
-        Settled::Failed(why) => {
+        Settled::Failed { why, .. } => {
             note_failed_settle(ctx, prefix, &why);
             refund_for(ctx, &charged, ledger).await;
             st.counters.released.fetch_add(1, Ordering::Relaxed);
@@ -1069,7 +1256,8 @@ async fn settle_after_dup(
             break;
         }
         let end = settle_end(kinds, want);
-        match stage_and_commit(ctx, &prefix[..end], &kinds[..end], want).await {
+        let items: Vec<(&Message, &Kind)> = prefix[..end].iter().zip(&kinds[..end]).collect();
+        match stage_and_commit(ctx, &items, want).await {
             Settled::Committed => {
                 // Everything this transaction did NOT carry gives its charge
                 // back; the rest of the claim comes back when the lease lapses.
@@ -1079,7 +1267,7 @@ async fn settle_after_dup(
             Settled::Duplicate => want /= 2,
             // A failure that is not a duplicate: nothing was settled, so give
             // the whole charge back and let the lease lapse.
-            Settled::Failed(why) => {
+            Settled::Failed { why, .. } => {
                 tracing::warn!(stage = %ctx.st.key(), error = %why, "the halved settle did not commit");
                 refund_for(ctx, charged, ledger).await;
                 return;
@@ -1102,11 +1290,46 @@ enum Settled {
     /// Rolled back on a duplicate — so the lease is still ours and another
     /// attempt is allowed.
     Duplicate,
-    Failed(String),
+    Failed {
+        why: String,
+        cause: Cause,
+    },
 }
 
-/// Build and commit one settle: `ack` the whole prefix, `push` the admitted part
-/// of it, atomically.
+/// What a failed settle says about trying part of it again. Only a claim over
+/// several partitions has a smaller part to try ([`handle_wide`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// The broker rolled this transaction back, and not over a duplicate.
+    /// Nothing in it moved now; an earlier attempt may have moved it already.
+    RolledBack,
+    /// This exact request can never be accepted, so nothing in it moved.
+    Refused,
+    /// Unknown outcome, or nothing to do with what was sent.
+    Elsewhere,
+}
+
+/// Sort a failed commit by its type and status, never by prose. The exception
+/// is a rollback: the client drops the broker's `reason` and keeps only text, so
+/// the prefix it puts there is all there is to tell one by.
+/// `the_broker_rolls_back_an_ack_it_does_not_hold` pins that text against a real
+/// broker. A rewording would read as [`Cause::Elsewhere`]: nothing is cut, and
+/// the claim waits for its lease.
+fn cause_of(error: &queen_mq::Error) -> Cause {
+    match error {
+        queen_mq::Error::Invalid(why) if why.starts_with("transaction rolled back:") => {
+            Cause::RolledBack
+        }
+        _ => match error.status() {
+            Some(400 | 413 | 422) => Cause::Refused,
+            _ => Cause::Elsewhere,
+        },
+    }
+}
+
+/// Build and commit one settle: `ack` every message in `items`, `push` the
+/// admitted part of it, atomically. Within each partition, `items` is in offset
+/// order.
 ///
 /// Ack-then-push loses the item; push-then-ack duplicates it. The transaction
 /// also carries the lease as a precondition, so a lease that lapsed while the
@@ -1121,18 +1344,13 @@ enum Settled {
 /// residual hazard is real and bounded, and the caller narrows it: a charge
 /// whose transaction then fails is refunded, guarded on the value that charge
 /// left behind.
-async fn stage_and_commit(
-    ctx: &Ctx,
-    prefix: &[Message],
-    kinds: &[Kind],
-    admitted: usize,
-) -> Settled {
+async fn stage_and_commit(ctx: &Ctx, items: &[(&Message, &Kind)], admitted: usize) -> Settled {
     let st = &ctx.st;
     let mut tx = ctx.queen.transaction();
     let mut forwarded = 0u64;
     let mut foreign = 0u64;
     let mut cost = 0i64;
-    for (m, kind) in prefix.iter().zip(kinds) {
+    for &(m, kind) in items {
         tx = tx.ack(m);
         if !matches!(kind, Kind::Work) {
             foreign += 1;
@@ -1151,7 +1369,12 @@ async fn stage_and_commit(
                 // kept as a dropped BATCH rather than a returned task: a relay
                 // that exits on an unexpected error stops the graph for ever,
                 // while abandoning a batch costs one lease.
-                Err(e) => return Settled::Failed(format!("could not stage a push: {e}")),
+                Err(e) => {
+                    return Settled::Failed {
+                        why: format!("could not stage a push: {e}"),
+                        cause: Cause::Refused,
+                    }
+                }
             }
         }
     }
@@ -1173,7 +1396,10 @@ async fn stage_and_commit(
             Settled::Committed
         }
         Err(e) if e.to_string().contains("QDUP") => Settled::Duplicate,
-        Err(e) => Settled::Failed(e.to_string()),
+        Err(e) => Settled::Failed {
+            cause: cause_of(&e),
+            why: e.to_string(),
+        },
     }
 }
 
@@ -1453,6 +1679,7 @@ mod tests {
                 source_is_interior: false,
                 check_foreign: false,
                 owns_unstamped: true,
+                wide_claims: false,
                 batch: 200,
                 concurrency: 4,
                 destinations: vec![],
@@ -1948,5 +2175,422 @@ mod tests {
                 assert!((0..=200).contains(&j), "wait {wait} gave {j}");
             }
         }
+    }
+
+    // -------------------------------------- one claim over several partitions
+
+    /// A message on `partition`, whose id says which one it is.
+    fn on(partition: &str, n: usize, data: Value) -> Message {
+        let mut m = msg(&format!("{partition}-{n}"), data);
+        m.partition_id = partition.into();
+        m.partition = partition.into();
+        m
+    }
+
+    #[test]
+    fn a_claim_becomes_one_lane_per_partition_in_offset_order() {
+        let st = runtime(vec![], 1.0);
+        // Interleaved, because nothing promises the partitions arrive one by one.
+        let msgs = [("a", 0), ("b", 0), ("a", 1), ("c", 0), ("b", 1), ("a", 2)]
+            .map(|(p, n)| on(p, n, json!({})));
+        let got: Vec<Vec<String>> = lanes(&st, msgs.to_vec())
+            .iter()
+            .map(|lane| {
+                assert_eq!(lane.msgs.len(), lane.kinds.len());
+                lane.msgs.iter().map(|m| m.transaction_id.clone()).collect()
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [vec!["a-0", "a-1", "a-2"], vec!["b-0", "b-1"], vec!["c-0"]]
+        );
+    }
+
+    #[test]
+    fn a_failed_commit_is_sorted_by_whether_a_smaller_one_could_pass() {
+        use queen_mq::Error;
+        let http = |status| Error::Http {
+            status,
+            message: String::new(),
+            code: None,
+            retry_after_seconds: None,
+        };
+        assert_eq!(
+            cause_of(&Error::Invalid(
+                "transaction rolled back: QTXN 1 acked message(s) on partition 7".into()
+            )),
+            Cause::RolledBack
+        );
+        for status in [400, 413, 422] {
+            assert_eq!(cause_of(&http(status)), Cause::Refused, "{status}");
+            let failed_over = Error::AllBackendsFailed {
+                attempted: 2,
+                last: Box::new(http(status)),
+            };
+            assert_eq!(cause_of(&failed_over), Cause::Refused, "{status}");
+        }
+        // None of these is about what was sent, so a smaller one changes nothing.
+        for status in [401, 403, 404, 408, 409, 429, 500, 502, 503, 504] {
+            assert_eq!(cause_of(&http(status)), Cause::Elsewhere, "{status}");
+        }
+        for error in [
+            Error::Timeout { millis: 1 },
+            Error::Network("connection reset".into()),
+            Error::Decode("not json".into()),
+            Error::Invalid("some other client-side check".into()),
+        ] {
+            assert_eq!(cause_of(&error), Cause::Elsewhere, "{error}");
+        }
+    }
+
+    /// Just enough of a broker for [`handle_wide`]: a commit settles every
+    /// partition it acks, a refusal settles none, and a renewal counts the
+    /// partitions still held. The live suite checks those same rules against a
+    /// real one.
+    #[derive(Default)]
+    struct FakeBroker {
+        held: Vec<String>,
+        /// Every ack of this partition is rolled back.
+        stuck: Option<&'static str>,
+        /// Every push to this partition is a duplicate.
+        duplicate: Option<&'static str>,
+        /// A transaction over more partitions than this is too large.
+        room: Option<usize>,
+        /// Commit one transaction and lose its reply.
+        lose_reply: bool,
+        /// Answer nothing but 503.
+        down: bool,
+        /// Answer a renewal with a 500.
+        cannot_renew: bool,
+        /// The partitions each transaction acked, in order.
+        sent: Vec<Vec<String>>,
+        renewals: usize,
+    }
+
+    type Fake = Arc<parking_lot::Mutex<FakeBroker>>;
+    type Answer = (axum::http::StatusCode, axum::Json<Value>);
+
+    async fn fake_transaction(
+        axum::extract::State(fake): axum::extract::State<Fake>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> Answer {
+        use axum::http::StatusCode;
+        let answer = |status, body| (status, axum::Json(body));
+        let rolled_back = |why: &str| {
+            answer(
+                StatusCode::OK,
+                json!({ "transactionId": "t", "success": false, "error": why }),
+            )
+        };
+
+        let mut b = fake.lock();
+        let mut acked: Vec<String> = Vec::new();
+        let mut pushed: Vec<String> = Vec::new();
+        for op in body["operations"].as_array().into_iter().flatten() {
+            if let Some(p) = op["partitionId"].as_str() {
+                if !acked.iter().any(|seen| seen == p) {
+                    acked.push(p.into());
+                }
+            }
+            for item in op["items"].as_array().into_iter().flatten() {
+                pushed.extend(item["partition"].as_str().map(String::from));
+            }
+        }
+        b.sent.push(acked.clone());
+
+        if b.down {
+            return answer(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "down" }));
+        }
+        if b.room.is_some_and(|room| acked.len() > room) {
+            return answer(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({ "error": "too large" }),
+            );
+        }
+        // Acks before pushes, as the broker checks them.
+        if acked
+            .iter()
+            .any(|p| !b.held.contains(p) || b.stuck == Some(p.as_str()))
+        {
+            return rolled_back(
+                "QTXN 1 acked message(s) on partition 7 are not leased by this worker or were \
+                 already acked; the transaction rolled back",
+            );
+        }
+        if pushed.iter().any(|p| b.duplicate == Some(p.as_str())) {
+            return rolled_back("QDUP a pushed message to out/p is a duplicate");
+        }
+        b.held.retain(|p| !acked.contains(p));
+        if std::mem::take(&mut b.lose_reply) {
+            return answer(StatusCode::BAD_GATEWAY, json!({ "error": "reply lost" }));
+        }
+        answer(
+            StatusCode::OK,
+            json!({ "transactionId": "t", "success": true, "results": [] }),
+        )
+    }
+
+    async fn fake_renewal(axum::extract::State(fake): axum::extract::State<Fake>) -> Answer {
+        let mut b = fake.lock();
+        b.renewals += 1;
+        let status = if b.cannot_renew {
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            axum::http::StatusCode::OK
+        };
+        let answer = json!({
+            "leaseId": "lease", "success": !b.held.is_empty(), "renewed": b.held.len()
+        });
+        (status, axum::Json(answer))
+    }
+
+    /// Claim two items on each of `partitions` and let the relay settle them.
+    /// The first item of `poisoned` can never be admitted.
+    async fn settle_claim(
+        partitions: &[&str],
+        poisoned: Option<&str>,
+        broker: FakeBroker,
+    ) -> (Arc<StageRuntime>, FakeBroker) {
+        let fake: Fake = Arc::new(parking_lot::Mutex::new(FakeBroker {
+            held: partitions.iter().map(|p| p.to_string()).collect(),
+            ..broker
+        }));
+        let router = axum::Router::new()
+            .route("/api/v1/transaction", axum::routing::post(fake_transaction))
+            .route(
+                "/api/v1/lease/:lease/extend",
+                axum::routing::post(fake_renewal),
+            )
+            .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let mut config = queen_mq::Config::new(format!(
+            "http://{}",
+            listener.local_addr().expect("address")
+        ));
+        // One retry, at once: that is how a lost reply becomes a rollback.
+        config.retry_attempts = 2;
+        config.retry_delay = Duration::from_millis(1);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut st = runtime(vec![], 1.0);
+        st.stage.wide_claims = true;
+        st.stage.destinations = vec![gate_core::Destination {
+            node: "n".into(),
+            queue: "out".into(),
+            label: "app/g/p/n/out".into(),
+            derive_id: true,
+            requires_stamp: false,
+            terminal: true,
+        }];
+        let queen = Queen::connect(config).expect("connect");
+        let ctx = Ctx {
+            budgets: Budgets::new(queen.clone()),
+            queen,
+            st: Arc::new(st),
+            traces: Arc::new(Traces::default()),
+        };
+        let msgs = (0..2)
+            .flat_map(|n| partitions.iter().map(move |p| (*p, n)))
+            .map(|(p, n)| {
+                let w = if poisoned == Some(p) && n == 0 {
+                    500
+                } else {
+                    1
+                };
+                on(p, n, json!({ "w": w }))
+            })
+            .collect();
+        handle(&ctx, msgs).await;
+
+        let broker = std::mem::take(&mut *fake.lock());
+        (ctx.st.clone(), broker)
+    }
+
+    fn count(counter: &AtomicU64) -> u64 {
+        counter.load(Ordering::Relaxed)
+    }
+
+    #[tokio::test]
+    async fn a_wide_claim_is_settled_in_one_transaction() {
+        let (st, broker) =
+            settle_claim(&["a", "b", "c", "d", "e"], None, FakeBroker::default()).await;
+        assert_eq!(broker.sent, [["a", "b", "c", "d", "e"]]);
+        assert!(broker.held.is_empty());
+        assert_eq!(broker.renewals, 0, "nothing was refused, so nothing to ask");
+        assert_eq!(count(&st.counters.popped), 10);
+        assert_eq!(count(&st.counters.forwarded), 10);
+        assert_eq!(count(&st.counters.commits), 1);
+        assert_eq!(count(&st.counters.splits), 0);
+    }
+
+    #[tokio::test]
+    async fn an_inadmissible_item_sets_only_its_own_partition_aside() {
+        let (st, broker) = settle_claim(&["a", "b", "c"], Some("b"), FakeBroker::default()).await;
+        assert_eq!(
+            broker.sent,
+            [vec!["a", "c"], vec!["b"]],
+            "the others first, together; then the nack, alone"
+        );
+        assert_eq!(count(&st.counters.deadlettered), 1);
+        assert_eq!(count(&st.counters.splits), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stuck_partition_holds_back_only_itself() {
+        let (st, broker) = settle_claim(
+            &["a", "b", "c", "d", "e", "f", "g", "h"],
+            None,
+            FakeBroker {
+                stuck: Some("f"),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(broker.held, ["f"], "every other partition settled");
+        assert_eq!(count(&st.counters.forwarded), 14);
+        assert_eq!(
+            count(&st.counters.splits),
+            3,
+            "8, then 4, then 2 partitions"
+        );
+        assert_eq!(broker.renewals, 3, "each cut asked first");
+        assert_eq!(count(&st.counters.released), 1, "the stuck partition");
+    }
+
+    /// The broker committed, the reply was lost, and the client's retry was
+    /// rolled back. Cutting that up would send every partition again for nothing.
+    #[tokio::test]
+    async fn a_claim_that_already_moved_is_not_cut() {
+        let (st, broker) = settle_claim(
+            &["a", "b", "c", "d"],
+            None,
+            FakeBroker {
+                lose_reply: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            broker.sent,
+            [["a", "b", "c", "d"], ["a", "b", "c", "d"]],
+            "the attempt and the client's own retry, and nothing after them"
+        );
+        assert!(broker.held.is_empty());
+        assert_eq!(broker.renewals, 1);
+        assert_eq!(count(&st.counters.splits), 0);
+    }
+
+    #[tokio::test]
+    async fn what_a_lost_reply_did_not_cover_is_still_settled() {
+        let (st, broker) = settle_claim(
+            &["a", "b", "c"],
+            Some("c"),
+            FakeBroker {
+                lose_reply: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            broker.sent,
+            [vec!["a", "b"], vec!["a", "b"], vec!["c"]],
+            "a and b had already moved; c had not"
+        );
+        assert!(broker.held.is_empty());
+        assert_eq!(count(&st.counters.deadlettered), 1);
+        assert_eq!(count(&st.counters.splits), 0);
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_holds_back_only_its_own_partition() {
+        let (st, broker) = settle_claim(
+            &["a", "b", "c", "d"],
+            None,
+            FakeBroker {
+                duplicate: Some("c"),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!broker.held.iter().any(|p| p != "c"), "{:?}", broker.held);
+        assert_eq!(
+            count(&st.counters.forwarded),
+            6,
+            "a, b and d, two items each"
+        );
+        assert_eq!(count(&st.counters.splits), 2);
+        assert_eq!(count(&st.counters.duplicates), 1);
+        assert_eq!(
+            broker.renewals, 0,
+            "the broker checks acks first, so a duplicate means the claim is still held"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_too_large_for_one_request_is_cut_until_it_fits() {
+        let (st, broker) = settle_claim(
+            &["a", "b", "c", "d"],
+            None,
+            FakeBroker {
+                room: Some(2),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            broker.sent,
+            [vec!["a", "b", "c", "d"], vec!["a", "b"], vec!["c", "d"]]
+        );
+        assert!(broker.held.is_empty());
+        assert_eq!(count(&st.counters.splits), 1);
+        assert_eq!(broker.renewals, 0);
+    }
+
+    /// An outage is everyone's problem. Cutting would turn one failing call into
+    /// dozens, against a broker that is already in trouble.
+    #[tokio::test]
+    async fn an_outage_is_never_cut() {
+        let (st, broker) = settle_claim(
+            &["a", "b", "c", "d"],
+            None,
+            FakeBroker {
+                down: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(broker.sent.len(), 2, "the attempt and its one retry");
+        assert_eq!(broker.held.len(), 4, "the lease brings them all back");
+        assert_eq!(broker.renewals, 0);
+        assert_eq!(count(&st.counters.splits), 0);
+        assert_eq!(count(&st.counters.released), 1);
+    }
+
+    /// Not knowing what a claim holds is not the same as knowing it holds
+    /// nothing, and it is no reason to cut either.
+    #[tokio::test]
+    async fn a_claim_that_cannot_be_asked_about_is_left_to_its_lease() {
+        let (st, broker) = settle_claim(
+            &["a", "b", "c", "d"],
+            Some("d"),
+            FakeBroker {
+                stuck: Some("b"),
+                cannot_renew: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(broker.sent, [["a", "b", "c"]]);
+        assert_eq!(broker.held.len(), 4, "the lease brings them all back");
+        assert_eq!(count(&st.counters.splits), 0);
+        assert_eq!(count(&st.counters.released), 1);
+        assert!(
+            st.wedge.read().is_some(),
+            "counted at its head, as any failed settle is"
+        );
     }
 }

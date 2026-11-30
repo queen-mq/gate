@@ -29,13 +29,15 @@ There is nothing else in the data plane.
 | | |
 |---|---|
 | **The limiter** | `kv.incr(key, delta, { max, ttl })`. The call that would break the ceiling **does not apply and returns the current value**, so `applied` **is** the admission decision — one round trip, no CAS loop, no read-then-write race. The TTL is create-only, so the window rotates by itself. |
-| **The relay** | One queen transaction: `ack(the source messages) + push(the next stage's queues)`, atomic. One source partition per claim, and every push goes to the **same-named partition** on the destination. |
+| **The relay** | One queen transaction: `ack(the source messages) + push(the next stage's queues)`, atomic. One source partition per claim, or as many as the broker picks in Watch, and every push goes to the **same-named partition** on the destination. |
 | **The scheduler** | The broker's wildcard long-poll. It picks candidate partitions in randomised order under `FOR UPDATE SKIP LOCKED`, so N workers spread across partitions with no coordination — and an idle stage is a parked poll holding no database connection. |
 
 What runs is one consumer per hop of one path. No pinned runners, no depth probes, no rotation
 cursor, no meter loop, no state document. The workers come from the **budget**, not from the
 partition count: a limiter never needs to drain faster than it admits, so a stage whose ceiling is
-200 items a second gets one lane however many partitions the ordering is spread over.
+200 items a second gets one lane however many partitions the ordering is spread over. Watch has no
+budget to size from, so each Watch stage runs up to 4 workers per replica, however many partitions
+it has, and the broker decides how many partitions each claim takes.
 
 ## What you declare
 
@@ -230,7 +232,7 @@ with no broker configured, which is green lines that verified nothing. CI sets
 | `GATE_KV_NAMESPACE` | `gate` | where the counters, the documents and the history live |
 | `GATE_HISTORY` | on | `off` keeps no roll-ups, refusals or Watch samples; the limiter is unaffected and Watch is refused |
 | `GATE_STAGE_BATCH` | 200 | the per-claim batch; also the divisor on the counter's traffic |
-| `GATE_LANE_CAPACITY` | 1000 | what one lane drains, items/s. `workers = clamp(ceil(cap_rate / this), 1, partitions)`, overridable with `GATE_STAGE_CONCURRENCY` |
+| `GATE_LANE_CAPACITY` | 1000 | what one lane drains, items/s. `workers = clamp(ceil(cap_rate / this), 1, partitions)`, overridable with `GATE_STAGE_CONCURRENCY`. A Watch stage runs `min(partitions, 4)` instead, with the same override |
 | `GATE_LEASE_SECONDS` | 10 | a **work** lease, renewed while a handler runs |
 | `GATE_POLL_TIMEOUT_SECONDS` | 30 | the parked long-poll window; paid in shutdown latency |
 | `GATE_MAX_PARK_MS` | 30000 | how long a handler holds its claim waiting for a window before releasing |
@@ -265,9 +267,11 @@ that timer; counters are one row each, so N replicas spend one budget.
 
 **The hot path writes nothing** — one kv batch and one transaction is the entire budget. Per stage
 there are counters (`popped`, `admitted`, `deferred`, `parked`, `released`, `forwarded`, `commits`,
-`duplicates`, `foreign`, `deadlettered`, `wedged`), and `forwarded / commits` is the number that
-explains a stage's throughput. `wedged` is the one to alert on: it counts a stage whose ack the
-broker keeps refusing at a claim head that never moves, which is a stuck cursor and not a budget
+`duplicates`, `splits`, `foreign`, `deadlettered`, `wedged`), and `forwarded / commits` is the
+number that explains a stage's throughput. `splits` counts the times a Watch claim over several
+partitions was refused and cut in half to free the healthy ones; it should stay near zero. `wedged`
+is the one to alert on: it counts a stage whose ack the broker keeps refusing at a claim head that
+never moves, which is a stuck cursor and not a budget
 backlog — the stage says so once at `ERROR` with the `seek` that fixes it. Denials are kept in a bounded in-process ring; admissions are counted, never
 traced. Rollups are opt-in per graph (`"counters": { "windowSeconds": 60 }`); the current storage
 and API contract is a fixed one-minute window, so `60` is the only accepted value. Observability is
