@@ -8,7 +8,7 @@
 //!
 //! # The three numbers it is built on
 //!
-//! **Prod, 2026-08-21, Query Insights, one hour.** Gate made roughly **275,000
+//! **v1, measured for one hour.** Gate made roughly **275,000
 //! "is there work?" calls** — `log_has_pending_v1` 138,656, `log_pop_specific_v1`
 //! 86,927, depth 39,505, streams state 9,949 — to move messages **963** times
 //! (`log_transaction_wire_v1`). That is **285 polls per relay**. Nothing was
@@ -133,7 +133,7 @@ pub const INTERIOR_SEED_SKEW: Duration = Duration::from_secs(120);
 /// has no such race: anything this runtime relays is at or after the seed.
 ///
 /// The mode travels alongside as `New` only so that a broker which ignores
-/// `subscriptionFrom` degrades to the race rather than to the incident; queen
+/// `subscriptionFrom` degrades to the race rather than to a wedged stage; queen
 /// 1.0.5 gives the timestamp precedence over the mode outright
 /// (`004_log_pop.sql:779-790`), so on the broker we run against the mode is not
 /// read at all.
@@ -149,7 +149,7 @@ pub const INTERIOR_SEED_SKEW: Duration = Duration::from_secs(120);
 /// The exception is an operator DELETING a consumer group on a runtime that has
 /// been up for weeks. The next pop then re-creates it seeded at that runtime's
 /// start, which may be well outside the broker's transaction window — the
-/// incident's own shape, arrived at from the other direction. This is not
+/// same failure, arrived at from the other direction. This is not
 /// closed, and it is not new: before this change the same deletion reseeded with
 /// `All`, at the head of the whole retained log, which is strictly worse. What
 /// is different is that the blast radius is now bounded by the runtime's age
@@ -176,10 +176,10 @@ pub fn interior_seed(started_at: SystemTime, skew: Duration) -> String {
 /// A relay transaction the broker refuses, at the same claim head, over and
 /// over.
 ///
-/// It exists because the 2026-09-02 incident was invisible for hours: the stage
-/// WARNed the identical rollback about ten times a second, and the only number
-/// that moved was `waiting_for_budget`, which said the backlog was waiting for a
-/// counter when nothing was. So a refusal that repeats at a head that never
+/// It exists because this failure is otherwise easy to miss: the stage WARNs
+/// the identical rollback many times a second, and the only number that moves
+/// is `waiting_for_budget`, which says the backlog is waiting for a counter
+/// when nothing is. So a refusal that repeats at a head that never
 /// advances is escalated ONCE to `ERROR`, with the remedy in the line, and
 /// counted separately from a released batch.
 pub struct Wedge {
@@ -188,7 +188,7 @@ pub struct Wedge {
     pub head: String,
     pub attempts: u64,
     /// Whether the `ERROR` line has already been written for this head. Once,
-    /// not once per attempt: ten lines a second is how the last one hid.
+    /// not once per attempt: a line repeated many times a second is easy to miss.
     pub escalated: bool,
 }
 
@@ -223,8 +223,8 @@ const WEDGE_ESCALATE_AFTER: u64 = 5;
 ///     relay writes such a queue, and only for a path that stamped its own name
 ///     on the frame, so a new group there can never need anything older than
 ///     the instant its own upstream stage started relaying. See
-///     [`interior_seed`], `Stage::source_is_interior`, and the incident both
-///     name;
+///     [`interior_seed`], and `Stage::source_is_interior` for the failure this
+///     prevents;
 /// * **`.auto_ack(false)`** — the relay settles inside its own transaction, so
 ///   an ack the client sent on its own would forward nothing and lose the item;
 /// * **`.wait(true)` with a 30s poll timeout** — this is the line that turns
@@ -1167,12 +1167,11 @@ fn is_ack_rejected(why: &str) -> bool {
 
 /// A settle the broker refused: warn always, escalate once.
 ///
-/// The 2026-09-02 incident ran for hours at `WARN`, ten lines a second, saying
-/// the same thing each time — and the only figure that moved was
-/// `waiting_for_budget`, which attributed a wedged cursor to a counter that had
-/// plenty left. So a refusal that repeats at a claim head that never advances is
-/// counted as [`StageCounters::wedged`] and said ONCE at `ERROR`, with the
-/// remedy in the line.
+/// At `WARN` alone, a wedged stage says the same thing many times a second, and
+/// the only figure that moves is `waiting_for_budget`, which attributes a wedged
+/// cursor to a counter that has plenty left. So a refusal that repeats at a
+/// claim head that never advances is counted as [`StageCounters::wedged`] and
+/// said ONCE at `ERROR`, with the remedy in the line.
 fn note_failed_settle(ctx: &Ctx, prefix: &[Message], why: &str) {
     let st = &ctx.st;
     let head = prefix

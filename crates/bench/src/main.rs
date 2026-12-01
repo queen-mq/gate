@@ -34,9 +34,9 @@
 //! * `contention` — N stages charging ONE shared counter. `kv.incr` on one key
 //!   was measured at 33k/s, and the budget is charged once per batch, so this
 //!   should be flat.
-//! * `idle` — the reason the rewrite is worth doing, from the other side. In
-//!   prod the old design made ~275,000 "is there work?" calls an hour to move
-//!   messages 963 times. An idle graph here should cost parked timers and
+//! * `idle` — the reason the rewrite is worth doing, from the other side. The
+//!   old design was measured making ~275,000 "is there work?" calls an hour to
+//!   move messages 963 times. An idle graph here should cost parked timers and
 //!   approximately nothing else.
 //!
 //! ```text
@@ -617,7 +617,7 @@ fn print_e2e(h: &Hist, got: u64, per_sec: i64) {
 /// What a declared graph costs while nothing is happening.
 ///
 /// The number this exists to replace: **~275,000 "is there work?" calls an hour**
-/// in prod, to move messages 963 times — 285 polls per relay. Here an idle stage
+/// on v1, to move messages 963 times — 285 polls per relay. Here an idle stage
 /// is a parked long-poll that releases its pooled PG connection before parking
 /// and is woken by the push notifier, so the expected answer is roughly one
 /// re-park per stage per poll timeout and nothing else.
@@ -662,7 +662,7 @@ async fn idle(g: &Arc<Gate>, cfg: &Cfg) -> Result<(), String> {
         "broker requests during the window", delta
     );
     println!("  {:<34} {:>12.0}", "extrapolated per hour", per_hour);
-    println!("  {:<34} {:>12}", "v1, measured in prod, per hour", 275_000);
+    println!("  {:<34} {:>12}", "v1, as measured, per hour", 275_000);
     let workers = g.workers(&name).await;
     println!(
         "  {:<34} {:>12}",

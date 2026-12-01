@@ -5,10 +5,6 @@ final; everything else in this document is the working-out. Where the working-ou
 constraint the settled brief could not have known about, it says so out loud and the item is
 in **§16 Open questions** — never resolved quietly.
 
-**Branch:** `gate-v2-kv`, worktree `/Users/alice/Work/queen-rrl-v2`. The main checkout at
-`/Users/alice/Work/queen-rrl` has uncommitted work in `crates/server/src/edge.rs` and is not
-touched by anything here.
-
 ---
 
 ## 0. The shape of the change, in one paragraph
@@ -31,7 +27,7 @@ edge set that pops a batch, asks the broker for permission in one KV call, and c
 These numbers belong in the code comments of the modules that exist because of them. Cite
 them; do not paraphrase them into adjectives.
 
-**Production, 2026-08-21, Query Insights, one hour.** Gate made roughly **275,000 "is there
+**v1, measured for one hour.** Gate made roughly **275,000 "is there
 work?" calls** — `log_has_pending_v1` 138,656, `log_pop_specific_v1` 86,927, depth 39,505,
 streams state 9,949 — to move messages **963 times** (`log_transaction_wire_v1`). That is
 **285 polls per relay**. Nothing was broken; that is what the v1 design costs when it is
@@ -66,7 +62,7 @@ The three facts that follow from the table and that the whole design is built on
 
 ## 2. The queen facts this design stands on
 
-Verified against `/Users/alice/Work/queen` at the time of writing. Do not re-derive them;
+Verified against Queen's source at the time of writing. Do not re-derive them;
 do re-check them if the broker minor version moves.
 
 | Fact | Where | Consequence for Gate |
@@ -260,7 +256,7 @@ gains: the low-priority path is not starved into a stalled graph by one unreadab
 is the failure `STALL_TOLERANCE` existed to bound. This is a deliberate exchange and it is
 recorded here rather than discovered later.
 
-### 3.7 Worked example — the author's `airbnb` graph
+### 3.7 Worked example — an `airbnb` graph
 
 The v1 flagship: three traffic classes, each isolated, merging into the one node that holds
 the egress-IP ceiling; prices first, photos last; the photo node limited per listing at a
@@ -535,21 +531,20 @@ Every line of that is load-bearing and every one gets a comment in the source:
   `log_txns` purge at
   `now() - GREATEST(dedup_window, completed_retention, 900s)`
   (`006_log_maintenance.sql:389`) — frames inside the margin are foreign and are settled by ack,
-  and an ack older than that window resolves nowhere. Which is the incident, below.
+  and an ack older than that window resolves nowhere. Which is the failure below.
 
-  **The incident, 2026-09-02.** `channel-go` redeclared `vrbo` adding a path `reviews` through the
-  pre-existing terminal node `partner`. The new stage `(reviews, partner)` read
-  `gate.channel-go.vrbo.partner.in` under a brand-new group, seeded with `All` at the oldest
-  retained frame of all 105 partitions: ~19,800 frames belonging to the other three paths, the
-  oldest twelve days old. Every one was foreign, foreign frames are settled by ack inside the
-  single relay transaction (§6.4/§6.7), and the broker resolves those acks by transaction hash
-  against `queen.log_txns` — purged long before the segments are. So every ack resolved nowhere,
-  the broker raised `QTXN ack references unknown transactionId; transaction rolled back`
-  (`005_log_ack.sql:1451`), and the transaction rolled back. Gate logged the refusal about ten
-  times a second per replica, for ever; the cursor never moved; both replicas OOMed at 512Mi; and
-  the console reported the backlog as `waiting_for_budget`, which was a lie — nothing was waiting
-  for a counter. An operator fixed it by seeking the group to the end. Two things came out of it:
-  this rule, and `StageCounters::wedged` (§6.4), so the next one has a number of its own.
+  **The failure this prevents.** Take a running graph, redeclared with a new path `reviews`
+  through its existing terminal node `partner`. The new stage `(reviews, partner)` reads
+  `gate.{app}.{graph}.partner.in` under a brand-new group. Seeded with `All`, that group would
+  start at the oldest retained frame of every partition, among frames that belong to the other
+  paths. Every one of those is foreign, foreign frames are settled by ack inside the single relay
+  transaction (§6.4/§6.7), and the broker resolves those acks by transaction hash against
+  `queen.log_txns` — purged long before the segments are. So an ack for an old frame resolves
+  nowhere, the broker raises `QTXN ack references unknown transactionId; transaction rolled back`
+  (`005_log_ack.sql:1451`), and the transaction rolls back. The cursor never moves, the stage
+  retries for ever, and the console reports the backlog as `waiting_for_budget`, although nothing
+  is waiting for a counter. Seeking the group to the end frees it. Two things guard against this:
+  this rule, and `StageCounters::wedged` (§6.4), which gives the failure a number of its own.
 
 ### 4.4 What no longer runs
 
@@ -805,8 +800,8 @@ txn.commit().await
   is still retained. Nothing Gate does moves that frame — the cursor is behind it, the ack that
   would advance the cursor is the thing being refused, and lease expiry hands the identical claim
   straight back. So after a few refusals at one claim head the stage escalates **once** to `ERROR`
-  — once, because ten identical `WARN` lines a second is precisely how the 2026-09-02 incident
-  stayed invisible for hours — naming the remedy
+  — once, because the same `WARN` line repeated many times a second is easy to miss — naming the
+  remedy
   (`POST /api/v1/consumer-groups/{group}/queues/{queue}/seek` with `{"toEnd": true}`) and bumping
   `StageCounters::wedged`. The counter matters as much as the line: with only `released`,
   `popped` and `waitingForBudget` to look at, a wedged cursor reads on the console as a busy
@@ -888,8 +883,8 @@ whether to trade away for per-path interior queues (`gate.{app}.{graph}.{node}.{
 which would remove it entirely at the cost of one queue per path-hop.
 
 **And the cost is bounded only because of where a new group starts.** "One ack per foreign
-message" is cheap when the foreign messages are *recent*. It is not cheap, and on 2026-09-02 it
-was not even possible, when a group's cursor is seeded at the head of a twelve-day retained log:
+message" is cheap when the foreign messages are *recent*. It is not cheap, and may not even be
+possible, when a group's cursor is seeded at the head of a long retained log:
 an ack resolves by transaction hash against `queen.log_txns`, which the broker purges after
 `GREATEST(dedup_window, completed_retention, 900s)` while the segments live for far longer, so an
 ack for a frame older than that window resolves nowhere and rolls the whole relay transaction
@@ -1324,7 +1319,7 @@ move.
 |---|---|---|
 | One gate runner per lane per shard, pinned | O | The wildcard pop + `SKIP LOCKED` is the scheduler (§4.3). No pinning, no runner-per-partition, no `max_partitions = 1` correctness argument. |
 | Gate consumer group named explicitly | R | §4.1: `gate.{app}.{graph}.{path}.{node}`, minted in one function, for the same measured reason (a group with no cursor owes its whole retained range). |
-| `subscription_mode = All` | R, **narrowed 2026-09-02** | §4.3. Kept, and for the unchanged reason, on every group whose source is an **ingress** queue — a producer writes it, so a group at the tail drops the backlog the limiter exists to pace. **Not** on a group whose source is a Gate-owned **interior** queue: those are seeded at the tail of the log as of the runtime's start (`subscription_from`), because only Gate's own relay writes them and only for a path that stamped its own name on the frame. `All` there put a newly declared path's group at the head of three other paths' twelve-day backlog, and acking a frame older than the broker's `log_txns` window is not possible — the stage rolled back for ever. `Stage::source_is_interior` carries the distinction so the consumer reads a bool. |
+| `subscription_mode = All` | R, **narrowed** | §4.3. Kept, and for the unchanged reason, on every group whose source is an **ingress** queue — a producer writes it, so a group at the tail drops the backlog the limiter exists to pace. **Not** on a group whose source is a Gate-owned **interior** queue: those are seeded at the tail of the log as of the runtime's start (`subscription_from`), because only Gate's own relay writes them and only for a path that stamped its own name on the frame. `All` there would put a newly declared path's group at the head of the other paths' retained backlog, and acking a frame older than the broker's `log_txns` window is not possible — the stage would roll back for ever. `Stage::source_is_interior` carries the distinction so the consumer reads a bool. |
 | `reset: true` on registration | O | No streams registration, no config hash, no state to clobber. |
 | `STREAM_MAX_WAIT` (the idle poll window) | R | Becomes `poll_timeout(30s)` on a parked long-poll. It can be 30s rather than 5s because the parked poll holds no connection and is push-woken; the ceiling is still shutdown latency, and the supervisor still awaits handles for `poll_timeout + 2s`. |
 | Gate closure: scope extraction and cost | R | §6.1. Five fixed dimensions become an arbitrary `scopeBy` payload path; cost is a declared path with a default and a max, integer-valued (§3.2). |
@@ -1523,7 +1518,7 @@ clears it).
 | `core/tests/graph.rs` (31 tests, 609 lines) | **mostly rewritten** | The `airbnb()` fixture is ported to the v2 document (§3.7) and must still *validate clean and warn about nothing* — that is the single most valuable test in the file and it stays, in the new vocabulary. The rule-name assertions follow §11's table. Tests for rules that are gone are deleted with a one-line reason each in the commit body. |
 | `core/tests/validate.rs` (33 tests, 567 lines) | **mostly rewritten** | Same. The flagship property test (`every_spec_that_validates_clean_divides_exactly_one_ceiling`, exhaustive over 6×5×5×22) is **deleted**, and its epitaph goes in the commit: *the property it enforces is now structural — there is one counter, so N ceilings cannot oversubscribe it. The 7131-against-5000 defect is not expressible.* Its replacement is `every_share_is_a_ceiling_on_one_counter`, which asserts the compiled `max` per path is `round(count_sub × share)` and monotone in priority. |
 | `server/tests/units.rs` (9 tests) | **partly ported** | `window_for` and the edge-group test go (no window, new group name). The five `eta::admits` tests port with their fixtures and their fixed instant. `the_gates_group_is_the_one_the_stream_runtime_derives` is replaced by a stage-group naming test. |
-| `server/tests/live.rs` (32 tests, 3076 lines) | **kept, ported, extended** | This suite is the most valuable artefact in the repository and the port is the bulk of the work. Ported unchanged in intent: exactly-once relay, per-partition ordering, replay refusal, QDUP poison recovery, interior-queue ownership, one-owner, declare/provision/store failure recovery, both replica-convergence tests, the reconcile loop, the depth stale-serve and 404 memo, the three ETA tests, the console draw. Rewritten: the priority tests, because §3.6 changes what priority *means* — the new assertion is that under saturation the high-share path continues to admit while the low-share path refuses, which is the property that was bought. Deleted with reasons: the strict-ordering leg tests, `a_leg_that_is_not_dry_holds_its_window_but_not_for_ever`, `a_wide_window_does_not_leak_priority_to_the_next_leg`. New: budget refund on a failed transaction, park-vs-release at the threshold, jitter under contention, fan-out branch identity, fan-in non-collapse, the breaker, and a foreign-path skip on a shared interior queue. Added 2026-09-02: `a_path_added_to_a_running_graph_starts_at_the_tail`, the regression test for §4.3's seeding rule — declare one path, leave a backlog on the terminal node's interior queue, add a second path through it, and assert the new group's `foreign` and `lag` are both zero while both paths still run end to end. |
+| `server/tests/live.rs` (32 tests, 3076 lines) | **kept, ported, extended** | This suite is the most valuable artefact in the repository and the port is the bulk of the work. Ported unchanged in intent: exactly-once relay, per-partition ordering, replay refusal, QDUP poison recovery, interior-queue ownership, one-owner, declare/provision/store failure recovery, both replica-convergence tests, the reconcile loop, the depth stale-serve and 404 memo, the three ETA tests, the console draw. Rewritten: the priority tests, because §3.6 changes what priority *means* — the new assertion is that under saturation the high-share path continues to admit while the low-share path refuses, which is the property that was bought. Deleted with reasons: the strict-ordering leg tests, `a_leg_that_is_not_dry_holds_its_window_but_not_for_ever`, `a_wide_window_does_not_leak_priority_to_the_next_leg`. New: budget refund on a failed transaction, park-vs-release at the threshold, jitter under contention, fan-out branch identity, fan-in non-collapse, the breaker, and a foreign-path skip on a shared interior queue. Added later: `a_path_added_to_a_running_graph_starts_at_the_tail`, the regression test for §4.3's seeding rule — declare one path, leave a backlog on the terminal node's interior queue, add a second path through it, and assert the new group's `foreign` and `lag` are both zero while both paths still run end to end. |
 | `FaultyBroker` harness | R, extended | §13.7. |
 | CI (`test.yml`) | R, **three fixes** | The trigger moves from `main` to `master` (the workflow may never have run on a push); the broker service moves to ≥ 1.0.4 so the depth route's happy path is exercised and not only its 404 fallback; clippy gets `-D warnings`. `PG_HOST` is set for Gate so the history layer stops being entirely untested. |
 | Dockerfile, `docker-build.yml`, `build.rs`, `ui/dist` compile dependency | R | Unchanged, plus the one dead layer-cache line fixed (`crates/bench/Cargo.toml` is missing from the manifest pre-copy, and the pre-copy buys nothing anyway without a `cargo fetch` between it and `COPY crates`). |
@@ -1724,8 +1719,7 @@ stages × derived_workers × replicas ÷ poll_timeout     pops per second
 What changed is `derived_workers`. It was `max(4, partitions of the source)`, which is a
 THROUGHPUT rule: size the consumer to the width of the queue, because the queue is what bounds
 you. In a rate limiter it does not — the budget does, by construction — so lanes beyond what
-the cap can feed are parked polls that can never have work. Stage measured ~200 gate consumers
-for a system whose largest declared budget is 400 items a second.
+the cap can feed are parked polls that can never have work.
 
 `plan::fitting_workers` derives it instead:
 
@@ -1735,12 +1729,12 @@ workers = clamp(ceil(cap_rate_per_sec / GATE_LANE_CAPACITY), 1, partitions)
 
 from the stage's tightest unconditional, unscoped budget with its `share` applied. A `whenOp`
 budget limits only the selected traffic and cannot size the whole node. A Watch stage has no
-budget to size from and runs at most `plan::WATCH_WORKERS` (4) workers. For the three graphs we
-run — sixteen stages, caps between 1.7 and 400 items a second — that is **one worker per
-stage**: sixteen parked polls per replica, about 1,900 pops an hour, against v1's ~275,000.
-`airbnb` is six of those sixteen, `vrbo` six and `google` four — a stage being one node on one
-path, so the four `airbnb` nodes become six stages across its three paths.
-`the_three_real_graphs_derive_one_worker_per_stage` pins the tally.
+budget to size from and runs at most `plan::WATCH_WORKERS` (4) workers. For the three graphs in
+`crates/core/tests/testdata/v1_graphs.json` — sixteen stages, caps between 2.5 and 500 items a
+second — that is **one worker per stage**: sixteen parked polls per replica, about 1,900 pops an
+hour, against v1's ~275,000. `alpha` is six of those sixteen, `gamma` six and `beta` four — a
+stage being one node on one path, so the four `alpha` nodes become six stages across its three
+paths. `the_three_graphs_derive_one_worker_per_stage` pins the tally.
 
 Partitions do not shrink with it. They are the ordering identity, one wildcard consumer drains
 all of them, and fewer lanes than partitions costs latency at saturation and nothing else.
@@ -1881,7 +1875,7 @@ refused here without instruction). **Confirm the rounding direction.**
 
 **(b) `alignment: rolling` is gone.** v1's two-bucket sliding window was chosen deliberately
 and is defended by a saturation property test, with a stated motivating case: *"no more than
-2000 from an IP in any ten seconds"*, where a fixed window's boundary doubling is exactly the
+N from an IP in any ten seconds"*, where a fixed window's boundary doubling is exactly the
 breach the limiter exists to prevent. v2 offers subdivision instead, which bounds the exposure
 to `2 × count/N` rather than `2 × count`. For the `airbnb` `ip-10s` budget at `subWindows: 10`
 that is 300 across a boundary against a declared 1500 — better than v1's fixed window and worse

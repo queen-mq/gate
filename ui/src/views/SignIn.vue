@@ -8,7 +8,7 @@
   redirect a browser that asks for HTML on any other path — but the shell is not
   any other path, so without this the console loaded, every fetch answered 401,
   and the operator got a dashboard full of "sign in required" with nowhere to
-  click. That is what stage showed the first time it was opened.
+  click.
 
   `next` carries the hash route back, so a link to a specific target survives
   the round trip through Google instead of dumping everyone on the overview.

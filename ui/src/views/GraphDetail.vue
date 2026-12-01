@@ -407,9 +407,8 @@ async function remove() {
                 </td>
                 <!-- The broker refusing the ack that would advance this stage's
                      cursor, at a head that never moves. A STUCK CURSOR, not a
-                     budget backlog — which is what the 2026-09-02 incident was
-                     read as for hours, because `waiting for budget` was the only
-                     number that moved. Non-zero means an operator has to seek
+                     budget backlog, even though `waiting for budget` is the only
+                     other number that moves. Non-zero means an operator has to seek
                      the group; the stage's own ERROR line carries the call. -->
                 <td class="py-2 tabular-nums"
                     :class="s.counters?.wedged ? 'text-bad' : 'text-fg-3'">

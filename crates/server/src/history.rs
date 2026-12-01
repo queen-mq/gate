@@ -789,11 +789,11 @@ mod tests {
     #[test]
     fn the_series_is_read_back_from_a_key() {
         assert_eq!(
-            series_of("hist:r:channel-go:airbnb.limit:0001760000000:a1b2c3d4e5f6"),
-            Some("channel-go:airbnb.limit")
+            series_of("hist:r:my-app:airbnb.limit:0001760000000:a1b2c3d4e5f6"),
+            Some("my-app:airbnb.limit")
         );
         assert_eq!(series_of("hist:t:a1b2c3d4e5f6"), None);
-        assert_eq!(series_of("graph:channel-go:airbnb"), None);
+        assert_eq!(series_of("graph:my-app:airbnb"), None);
         assert_eq!(pad(-5), "0000000000000");
         assert!(pad(1_760_000_000_000) < pad(1_760_000_060_000));
     }

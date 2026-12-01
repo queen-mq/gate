@@ -82,7 +82,7 @@ fn the_worker_count_comes_from_the_budget_and_not_from_the_partitions() {
 
     // 200 per second against a lane that drains a thousand: ONE, and the
     // sixteen partitions it is spread over do not change that. This is the
-    // shape of every real graph we run.
+    // usual shape of a graph.
     assert_eq!(with_partitions(&node(200, 1000), 16), 1);
     // The same ceiling expressed over a longer window is the same rate.
     assert_eq!(with_partitions(&node(12_000, 60_000), 16), 1);
@@ -467,7 +467,7 @@ mod body_limit {
     async fn a_push_accepts_a_body_axums_default_would_have_refused() {
         let res = gate_server::api::router(app())
             .oneshot(
-                Request::post("/v1/apps/channel-go/graphs/google/nodes/hotel/push")
+                Request::post("/v1/apps/app/graphs/g/nodes/n/push")
                     .header("content-type", "application/json")
                     .body(body_of(3 * MIB))
                     .unwrap(),
@@ -477,8 +477,8 @@ mod body_limit {
         assert_ne!(
             res.status(),
             StatusCode::PAYLOAD_TOO_LARGE,
-            "a 3 MiB push was refused for its size: this is the 2 MiB default that \
-             cost a caller a week of undelivered pushes, and raising it is the point"
+            "a 3 MiB push was refused for its size: this is axum's 2 MiB default, \
+             and raising it is the point"
         );
     }
 
@@ -487,7 +487,7 @@ mod body_limit {
         let over = gate_server::knobs::knobs().max_push_body + MIB;
         let res = gate_server::api::router(app())
             .oneshot(
-                Request::post("/v1/apps/channel-go/graphs/google/nodes/hotel/push")
+                Request::post("/v1/apps/app/graphs/g/nodes/n/push")
                     .header("content-type", "application/json")
                     .body(body_of(over))
                     .unwrap(),
@@ -509,7 +509,7 @@ mod body_limit {
         // request that no declaration has ever needed.
         let res = gate_server::api::router(app())
             .oneshot(
-                Request::put("/v1/apps/channel-go/graphs/google")
+                Request::put("/v1/apps/app/graphs/g")
                     .header("content-type", "application/json")
                     .body(body_of(3 * MIB))
                     .unwrap(),

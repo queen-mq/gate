@@ -7,7 +7,7 @@
 //! that is the entire budget. Everything here is either an `AtomicU64` or a
 //! bounded in-process ring.
 //!
-//! Prod, 2026-08-21, one hour: v1 made ~275,000 "is there work?" calls
+//! Measured for one hour, v1 made ~275,000 "is there work?" calls
 //! (`log_has_pending_v1` 138,656, `log_pop_specific_v1` 86,927, depth 39,505,
 //! streams state 9,949) to move messages **963** times. 285 polls per relay.
 //! Nothing was broken; that is what the observability of the old design cost
@@ -78,13 +78,13 @@ pub struct StageCounters {
     /// would advance the cursor, at a claim head that never moves, so the same
     /// batch comes back for ever.
     ///
-    /// It is here because the 2026-09-02 incident had no number of its own. A
-    /// stage whose group had been seeded at the head of another path's twelve-
-    /// day-old backlog could not ack a single frame — `log_txns` no longer held
-    /// the hashes — and every figure the console could show said something else:
-    /// `released` (which is ordinary pacing), `popped` (which was climbing), and
-    /// worst of all `waitingForBudget`, which named a counter that was not the
-    /// problem. Counted once per escalation, not once per refusal.
+    /// It is here because nothing else shows this. A stage whose group was
+    /// seeded at the head of another path's old backlog cannot ack those frames
+    /// — `log_txns` no longer holds the hashes — and every other figure the
+    /// console shows says something else: `released` (which is ordinary pacing),
+    /// `popped` (which keeps climbing), and worst of all `waitingForBudget`,
+    /// which names a counter that is not the problem. Counted once per
+    /// escalation, not once per refusal.
     pub wedged: AtomicU64,
 }
 

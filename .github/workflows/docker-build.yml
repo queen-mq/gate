@@ -12,9 +12,8 @@ name: Docker Image
 # hand: https://github.com/orgs/<org>/packages -> gate -> Package settings ->
 # Change visibility.
 #
-# Both architectures are built. arm64 is not decoration: the whole team develops
-# on Apple silicon, and an amd64-only image cannot be run locally to reproduce
-# what stage is doing.
+# Both architectures are built. arm64 is not decoration: it lets the same image
+# run natively on Apple silicon.
 
 on:
   push:
@@ -49,7 +48,7 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
         else
           # Not "latest-and-nothing-else": an untagged build still gets an
-          # immutable name, because `sha-` is what stage.yaml should pin. A
+          # immutable name, because `sha-` is what a deployment should pin. A
           # version tag can be overwritten; a sha cannot.
           VERSION="sha-$SHA"
         fi

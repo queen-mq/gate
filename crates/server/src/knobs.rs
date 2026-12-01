@@ -52,11 +52,11 @@ pub struct Knobs {
     ///
     /// The worker count is DERIVED from the budget now
     /// (`plan::fitting_workers`), and that is what makes this number small. The
-    /// three graphs we actually run — sixteen stages across airbnb, vrbo and
-    /// google, with caps between 1.7 and 400 items a second — derive **one**
+    /// three graphs in `crates/core/tests/testdata/v1_graphs.json` — sixteen
+    /// stages, with caps between 2.5 and 500 items a second — derive **one**
     /// worker per stage. Sixteen parked polls per replica, or about **1,900 pops
     /// an hour**, against the ~275,000 "is there work?" calls v1 was measured
-    /// making in prod: a factor of a hundred and forty.
+    /// making: a factor of a hundred and forty.
     ///
     /// It used to be `max(4, partitions)`, which is a throughput rule and the
     /// wrong one here — the same sixteen stages parked 128 consumers for
@@ -130,17 +130,13 @@ pub struct Knobs {
     /// `Failed to buffer the request body: length limit exceeded` and names
     /// neither the limit nor the fact that it is ours.
     ///
-    /// It was measured from prod on 2026-09-04, from both sides of the wall, by
-    /// a caller that had spent a week failing against it: pushes of 11,408 /
-    /// 10,387 / 8,976 records went through, and pushes of 12,000 and 16,096 did
-    /// not. Divide, and 2 MiB is exactly where those cross — the payloads run
-    /// about 130 to 175 bytes a record depending on the vendor.
+    /// A large batch reaches it easily: at 175 bytes a record, 2 MiB is just
+    /// under 12,000 records.
     ///
-    /// 8 MiB, and the ceiling on the ceiling is memory rather than taste: the
-    /// service runs with a 512 MiB limit, and a body limit is a per-request
-    /// buffer. Four times the old value keeps a large caller comfortably inside
-    /// it while a burst of ten concurrent pushes still costs under a sixth of
-    /// the pod.
+    /// 8 MiB, and the ceiling on the ceiling is memory rather than taste: a
+    /// body limit is a per-request buffer. Four times the old value keeps a
+    /// large caller comfortably inside it, while a burst of ten concurrent
+    /// pushes still costs under a sixth of a pod with a 512 MiB limit.
     ///
     /// PUSH ROUTES ONLY. Declaring a graph or reading the console has no reason
     /// to accept megabytes, and axum's default is the right answer everywhere

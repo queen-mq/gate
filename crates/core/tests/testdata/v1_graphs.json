@@ -1,6 +1,6 @@
 {
-  "airbnb": {
-    "application": "channel-go",
+  "alpha": {
+    "application": "example-app",
     "breach": [
       {
         "maxAttempts": 3,
@@ -15,23 +15,23 @@
     ],
     "edges": [
       {
-        "from": "prices",
+        "from": "writes",
         "to": "ip"
       },
       {
-        "from": "messages",
+        "from": "chat",
         "priority": 1,
         "to": "ip"
       },
       {
-        "from": "content",
+        "from": "media",
         "priority": 1,
         "to": "ip"
       }
     ],
-    "name": "airbnb",
+    "name": "alpha",
     "nodes": {
-      "content": {
+      "chat": {
         "admitted": {
           "partitionBy": "connection",
           "partitions": 64
@@ -39,17 +39,31 @@
         "budgets": [
           {
             "alignment": "rolling",
-            "asOf": "2026-05-19",
-            "cap": 1000,
+            "asOf": "2026-01-01",
+            "cap": 150,
             "confidence": "documented",
-            "id": "listings-put",
+            "id": "chat-post",
             "match": {
               "op": [
-                "listing.update"
+                "chat.send"
               ]
             },
             "periodSeconds": 60,
-            "source": "developer.withairbnb.com/homes/docs/rate-limits"
+            "source": "docs.example.com/rate-limits"
+          },
+          {
+            "alignment": "rolling",
+            "asOf": "2026-01-01",
+            "cap": 480,
+            "confidence": "documented",
+            "id": "chat-get",
+            "match": {
+              "op": [
+                "chat.read"
+              ]
+            },
+            "periodSeconds": 60,
+            "source": "docs.example.com/rate-limits"
           }
         ],
         "cost": {
@@ -79,39 +93,39 @@
         "budgets": [
           {
             "alignment": "rolling",
-            "asOf": "2026-05-19",
-            "cap": 2000,
+            "asOf": "2026-01-01",
+            "cap": 1500,
             "confidence": "documented",
             "id": "ip-10s",
             "periodSeconds": 10,
-            "source": "developer.withairbnb.com/homes/docs/rate-limits"
+            "source": "docs.example.com/rate-limits"
           },
           {
             "alignment": "rolling",
-            "asOf": "2026-05-19",
-            "cap": 20000,
+            "asOf": "2026-01-01",
+            "cap": 22000,
             "confidence": "documented",
             "id": "ip-5m",
             "periodSeconds": 300,
-            "source": "developer.withairbnb.com/homes/docs/rate-limits"
+            "source": "docs.example.com/rate-limits"
           },
           {
             "alignment": "rolling",
-            "asOf": "2026-05-19",
-            "cap": 200000,
+            "asOf": "2026-01-01",
+            "cap": 240000,
             "confidence": "documented",
             "id": "ip-1h",
             "periodSeconds": 3600,
-            "source": "developer.withairbnb.com/homes/docs/rate-limits"
+            "source": "docs.example.com/rate-limits"
           },
           {
             "alignment": "rolling",
-            "asOf": "2026-05-19",
-            "cap": 4500000,
+            "asOf": "2026-01-01",
+            "cap": 5400000,
             "confidence": "documented",
             "id": "ip-1d",
             "periodSeconds": 86400,
-            "source": "developer.withairbnb.com/homes/docs/rate-limits"
+            "source": "docs.example.com/rate-limits"
           }
         ],
         "cost": {
@@ -132,7 +146,7 @@
           "leaseSeconds": 1
         }
       },
-      "messages": {
+      "media": {
         "admitted": {
           "partitionBy": "connection",
           "partitions": 64
@@ -140,31 +154,17 @@
         "budgets": [
           {
             "alignment": "rolling",
-            "asOf": "2026-05-19",
-            "cap": 100,
+            "asOf": "2026-01-01",
+            "cap": 1050,
             "confidence": "documented",
-            "id": "messaging-post",
+            "id": "media-put",
             "match": {
               "op": [
-                "messaging.send"
+                "media.update"
               ]
             },
             "periodSeconds": 60,
-            "source": "developer.withairbnb.com/homes/docs/rate-limits"
-          },
-          {
-            "alignment": "rolling",
-            "asOf": "2026-05-19",
-            "cap": 400,
-            "confidence": "documented",
-            "id": "messaging-get",
-            "match": {
-              "op": [
-                "messaging.pull"
-              ]
-            },
-            "periodSeconds": 60,
-            "source": "developer.withairbnb.com/homes/docs/rate-limits"
+            "source": "docs.example.com/rate-limits"
           }
         ],
         "cost": {
@@ -186,7 +186,7 @@
           "leaseSeconds": 1
         }
       },
-      "prices": {
+      "writes": {
         "admitted": {
           "partitionBy": "connection",
           "partitions": 64
@@ -213,8 +213,8 @@
     },
     "version": 1
   },
-  "google": {
-    "application": "channel-go",
+  "beta": {
+    "application": "example-app",
     "breach": [
       {
         "maxAttempts": 3,
@@ -229,15 +229,15 @@
     ],
     "edges": [
       {
-        "from": "hotel",
+        "from": "first",
         "to": "account"
       },
       {
-        "from": "vr",
+        "from": "second",
         "to": "account"
       }
     ],
-    "name": "google",
+    "name": "beta",
     "nodes": {
       "account": {
         "admitted": {
@@ -247,21 +247,21 @@
         "budgets": [
           {
             "alignment": "rolling",
-            "asOf": "2026-08-12",
-            "cap": 400,
+            "asOf": "2026-01-01",
+            "cap": 500,
             "confidence": "documented",
             "id": "account-1s",
             "periodSeconds": 1,
-            "source": "developers.google.com/hotels/hotel-prices/dev-guide/api-limits"
+            "source": "docs.example.com/rate-limits"
           },
           {
             "alignment": "rolling",
-            "asOf": "2026-08-12",
-            "cap": 4000,
+            "asOf": "2026-01-01",
+            "cap": 5000,
             "confidence": "documented",
             "id": "account-10s",
             "periodSeconds": 10,
-            "source": "developers.google.com/hotels/hotel-prices/dev-guide/api-limits"
+            "source": "docs.example.com/rate-limits"
           }
         ],
         "cost": {
@@ -282,7 +282,7 @@
           "leaseSeconds": 1
         }
       },
-      "hotel": {
+      "first": {
         "admitted": {
           "partitionBy": "connection",
           "partitions": 64
@@ -306,7 +306,7 @@
           "leaseSeconds": 1
         }
       },
-      "vr": {
+      "second": {
         "admitted": {
           "partitionBy": "connection",
           "partitions": 64
@@ -333,8 +333,8 @@
     },
     "version": 1
   },
-  "vrbo": {
-    "application": "channel-go",
+  "gamma": {
+    "application": "example-app",
     "breach": [
       {
         "maxAttempts": 3,
@@ -353,19 +353,19 @@
         "to": "partner"
       },
       {
-        "from": "promotions",
+        "from": "offers",
         "priority": 1,
         "to": "partner"
       },
       {
-        "from": "content",
+        "from": "media",
         "priority": 1,
         "to": "partner"
       }
     ],
-    "name": "vrbo",
+    "name": "gamma",
     "nodes": {
-      "content": {
+      "media": {
         "admitted": {
           "partitionBy": "connection",
           "partitions": 64
@@ -373,12 +373,47 @@
         "budgets": [
           {
             "alignment": "rolling",
-            "asOf": "2026-08-12",
-            "cap": 1800,
+            "asOf": "2026-01-01",
+            "cap": 1950,
             "confidence": "documented",
-            "id": "content-30",
+            "id": "media-60s",
             "periodSeconds": 60,
-            "source": "developer.expediagroup.com/supply/lodging/docs \u2014 rate limits"
+            "source": "docs.example.com/rate-limits"
+          }
+        ],
+        "cost": {
+          "default": 1,
+          "field": "httpCost",
+          "max": 100
+        },
+        "entry": true,
+        "lanes": [
+          {
+            "cap": "ceiling",
+            "concurrency": 8,
+            "default": true,
+            "name": "in"
+          }
+        ],
+        "pacing": {
+          "batch": 200,
+          "leaseSeconds": 1
+        }
+      },
+      "offers": {
+        "admitted": {
+          "partitionBy": "connection",
+          "partitions": 64
+        },
+        "budgets": [
+          {
+            "alignment": "rolling",
+            "asOf": "2026-01-01",
+            "cap": 1500,
+            "confidence": "documented",
+            "id": "offers-60s",
+            "periodSeconds": 60,
+            "source": "docs.example.com/rate-limits"
           }
         ],
         "cost": {
@@ -408,21 +443,21 @@
         "budgets": [
           {
             "alignment": "rolling",
-            "asOf": "2026-08-12",
-            "cap": 500,
+            "asOf": "2026-01-01",
+            "cap": 600,
             "confidence": "documented",
             "id": "partner-10s",
             "periodSeconds": 10,
-            "source": "developer.expediagroup.com/supply/lodging/docs \u2014 rate limits"
+            "source": "docs.example.com/rate-limits"
           },
           {
             "alignment": "rolling",
-            "asOf": "2026-08-12",
-            "cap": 3000,
+            "asOf": "2026-01-01",
+            "cap": 2000,
             "confidence": "documented",
             "id": "partner-60s",
             "periodSeconds": 60,
-            "source": "developer.expediagroup.com/supply/lodging/docs \u2014 rate limits"
+            "source": "docs.example.com/rate-limits"
           }
         ],
         "cost": {
@@ -443,41 +478,6 @@
           "leaseSeconds": 1
         }
       },
-      "promotions": {
-        "admitted": {
-          "partitionBy": "connection",
-          "partitions": 64
-        },
-        "budgets": [
-          {
-            "alignment": "rolling",
-            "asOf": "2026-08-12",
-            "cap": 1200,
-            "confidence": "documented",
-            "id": "promotions-v2",
-            "periodSeconds": 60,
-            "source": "developer.expediagroup.com/supply/lodging/docs \u2014 rate limits"
-          }
-        ],
-        "cost": {
-          "default": 1,
-          "field": "httpCost",
-          "max": 100
-        },
-        "entry": true,
-        "lanes": [
-          {
-            "cap": "ceiling",
-            "concurrency": 8,
-            "default": true,
-            "name": "in"
-          }
-        ],
-        "pacing": {
-          "batch": 200,
-          "leaseSeconds": 1
-        }
-      },
       "push": {
         "admitted": {
           "partitionBy": "connection",
@@ -486,12 +486,12 @@
         "budgets": [
           {
             "alignment": "rolling",
-            "asOf": "2026-08-12",
-            "cap": 900,
+            "asOf": "2026-01-01",
+            "cap": 840,
             "confidence": "inferred",
-            "id": "push-xml",
+            "id": "push-30s",
             "periodSeconds": 30,
-            "source": "developer.expediagroup.com/supply/lodging/docs \u2014 rate limits"
+            "source": "docs.example.com/rate-limits"
           }
         ],
         "cost": {

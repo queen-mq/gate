@@ -215,25 +215,24 @@ pub struct Stage {
     /// It decides where a NEW group's cursor is seeded, and it is the one fact
     /// that makes seeding at the tail safe. See `relay::spawn`.
     ///
-    /// # The incident, 2026-09-02
+    /// # The failure this prevents
     ///
-    /// `channel-go` redeclared its `vrbo` graph adding a path `reviews` through
-    /// the pre-existing terminal node `partner`. That compiled a stage reading
-    /// the INTERIOR queue `gate.channel-go.vrbo.partner.in` under a brand-new
-    /// group, and every group Gate owned was seeded with `All` — so the group's
-    /// cursor started at the oldest retained frame of all 105 partitions, about
-    /// 19,800 frames belonging to the other three paths, the oldest twelve days
-    /// old. Every one of them was foreign, foreign frames are settled by ack
-    /// inside the relay's single transaction (§6.4/§6.7), and the broker
-    /// resolves those acks by transaction hash against `queen.log_txns` — which
-    /// it purges after `GREATEST(dedup_window, completed_retention, 900s)`
-    /// (`006_log_maintenance.sql:389`), far short of the segment retention. A
-    /// twelve-day-old hash resolves nowhere, so the broker raised `QTXN ack
-    /// references unknown transactionId; transaction rolled back`
-    /// (`005_log_ack.sql:1451`) and rolled the whole relay transaction back. The
-    /// cursor never moved, the stage retried about ten times a second per
-    /// replica for ever, both replicas OOMed, and the console reported the
-    /// backlog as `waiting_for_budget` — which nothing was.
+    /// Take a running graph, redeclared with a new path `reviews` through its
+    /// existing terminal node `partner`. That compiles a stage reading the
+    /// INTERIOR queue `gate.{app}.{graph}.partner.in` under a brand-new group.
+    /// Seeded with `All`, as every group Gate owned once was, its cursor would
+    /// start at the oldest retained frame of every partition, among frames that
+    /// belong to the other paths. Every one of those is foreign, foreign frames
+    /// are settled by ack inside the relay's single transaction (§6.4/§6.7), and
+    /// the broker resolves those acks by transaction hash against
+    /// `queen.log_txns` — which it purges after
+    /// `GREATEST(dedup_window, completed_retention, 900s)`
+    /// (`006_log_maintenance.sql:389`), far short of the segment retention. An
+    /// older hash resolves nowhere, so the broker raises `QTXN ack references
+    /// unknown transactionId; transaction rolled back` (`005_log_ack.sql:1451`)
+    /// and rolls the whole relay transaction back. The cursor never moves, the
+    /// stage retries for ever, and the console reports the backlog as
+    /// `waiting_for_budget` — which nothing is.
     ///
     /// # Why the rule is exact and not a heuristic
     ///

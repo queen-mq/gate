@@ -22,7 +22,7 @@ const V1_TARGET: &str = r#"
   "version": 1,
   "budgets": [
     { "id": "api", "cap": 3000, "periodSeconds": 60, "alignment": "calendar",
-      "confidence": "documented", "source": "portal docs", "asOf": "2026-08-18" }
+      "confidence": "documented", "source": "vendor docs", "asOf": "2026-01-01" }
   ],
   "lanes": [
     { "name": "urgent", "cap": "ceiling", "concurrency": 8 },
@@ -46,20 +46,20 @@ const V1_GRAPH: &str = r#"
     "prices":   { "entry": true, "budgets": [],
                   "cost": { "field": "httpCost", "default": 1, "max": 100 } },
     "messages": { "entry": true,
-                  "budgets": [ { "id": "msg-post", "cap": 100, "periodSeconds": 60,
+                  "budgets": [ { "id": "msg-post", "cap": 120, "periodSeconds": 60,
                                  "alignment": "rolling", "confidence": "documented",
-                                 "source": "portal docs", "asOf": "2026-05-19" } ],
+                                 "source": "vendor docs", "asOf": "2026-01-01" } ],
                   "cost": { "field": "httpCost", "default": 1, "max": 1 } },
     "photos":   { "entry": true, "shardBy": "entity", "shards": 64,
                   "budgets": [ { "id": "photo-del-weekly", "cap": 100,
                                  "periodSeconds": 604800, "alignment": "rolling",
                                  "scope": ["entity"], "maxKeys": 200000,
-                                 "confidence": "documented", "source": "portal docs",
-                                 "asOf": "2026-05-19" } ],
+                                 "confidence": "documented", "source": "vendor docs",
+                                 "asOf": "2026-01-01" } ],
                   "cost": { "field": "httpCost", "default": 1, "max": 1 } },
     "ip":       { "budgets": [ { "id": "ip-10s", "cap": 1500, "periodSeconds": 10,
                                  "alignment": "rolling", "confidence": "documented",
-                                 "source": "portal docs", "asOf": "2026-05-19" } ],
+                                 "source": "vendor docs", "asOf": "2026-01-01" } ],
                   "cost": { "field": "httpCost", "default": 1, "max": 100 },
                   "admitted": { "partitionBy": "connection", "partitions": 64 } }
   },
@@ -320,14 +320,13 @@ fn a_fractional_cost_is_rounded_up_and_named() {
     assert!(rules(&m.warnings).contains(&"cost"));
 }
 
-/// Three real v1 documents, and the property that matters most about all of
+/// Three complete v1 documents, and the property that matters most about all of
 /// them: what the migration produces must be a document this build ACCEPTS.
 ///
-/// The fixture is channel-go's own three graphs, captured from its source: the
-/// declarations a live caller PUTs on every boot of every replica. They are here
-/// because a mapping that answers 200 and produces something `validate` refuses
-/// is not a mapping — and that is exactly what this build did, in three
-/// different ways at once, until the integration ran:
+/// The fixture is three made-up graphs, with the shapes and kinds of limit a
+/// real caller declares. They are here because a mapping that answers 200 and
+/// produces something `validate` refuses is not a mapping — and that is exactly
+/// what an earlier build did, in three different ways at once:
 ///
 /// * `subwindow-range` — `rolling` over a DAY mapped to 86400 sub-windows,
 ///   which validation refuses above 3600.
@@ -341,11 +340,11 @@ fn a_fractional_cost_is_rounded_up_and_named() {
 /// answered 200 with warnings naming every field that was mapped or ignored —
 /// never a silent success and never a 422 for having been written last year"*.
 #[test]
-fn three_real_v1_graphs_migrate_into_documents_this_build_accepts() {
-    let raw = include_str!("testdata/v1_channel_go_graphs.json");
+fn three_v1_graphs_migrate_into_documents_this_build_accepts() {
+    let raw = include_str!("testdata/v1_graphs.json");
     let graphs: std::collections::BTreeMap<String, v1::GraphSpec> =
         serde_json::from_str(raw).expect("the fixture must parse as v1 documents");
-    assert_eq!(graphs.len(), 3, "airbnb, vrbo and google");
+    assert_eq!(graphs.len(), 3, "alpha, beta and gamma");
 
     for (name, spec) in &graphs {
         let m = migrate::from_v1_graph(spec)
@@ -384,13 +383,13 @@ fn three_real_v1_graphs_migrate_into_documents_this_build_accepts() {
     }
 }
 
-/// The three real graphs derive **one** worker per stage — which is the number
+/// The same three graphs derive **one** worker per stage — which is the number
 /// three doc surfaces quote, so it is pinned here rather than left to drift.
 ///
-/// These documents are the whole reason the rule changed. Every node in them
+/// Documents like these are why the rule changed. Every node in them
 /// declares `lanes[].concurrency: 8` and partitions in the dozens, so the old
 /// `max(4, partitions)` parked 128 consumers across sixteen stages; the tightest
-/// ceiling any of them actually admits is 400 items a second and the loosest 1.7,
+/// ceiling any of them actually admits is 500 items a second and the loosest 2.5,
 /// which one lane of `LANE_CAPACITY` covers with room to spare.
 ///
 /// If this fails because a graph grew a stage, update the count. If it fails
@@ -398,8 +397,8 @@ fn three_real_v1_graphs_migrate_into_documents_this_build_accepts() {
 /// the idle-cost note in `README.md`, `DESIGN_GATE_V2.md` §15A and
 /// `knobs::Knobs::poll_timeout` all quote the old one.
 #[test]
-fn the_three_real_graphs_derive_one_worker_per_stage() {
-    let raw = include_str!("testdata/v1_channel_go_graphs.json");
+fn the_three_graphs_derive_one_worker_per_stage() {
+    let raw = include_str!("testdata/v1_graphs.json");
     let graphs: std::collections::BTreeMap<String, v1::GraphSpec> =
         serde_json::from_str(raw).expect("the fixture must parse as v1 documents");
 
@@ -416,5 +415,5 @@ fn the_three_real_graphs_derive_one_worker_per_stage() {
             total += 1;
         }
     }
-    assert_eq!(total, 16, "sixteen stages across airbnb, vrbo and google");
+    assert_eq!(total, 16, "sixteen stages across alpha, beta and gamma");
 }

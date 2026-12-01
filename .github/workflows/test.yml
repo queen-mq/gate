@@ -33,8 +33,8 @@ jobs:
 
     services:
       queen:
-        # Queen 2, the broker prod runs: its state is its own Raft log, so there is
-        # no database to provide, and kv is always on.
+        # Queen 2 keeps its state in its own Raft log, so there is no database to
+        # provide, and kv is always on.
         image: ghcr.io/queen-mq/queen:2.11.0
         env:
           # A consumer group created at the tail skips every message already waiting.

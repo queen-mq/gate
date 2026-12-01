@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn only_an_http_name_without_a_path_is_looked_up_once() {
-        let name = "queen-mq-v2.queen.svc.cluster.local:6632";
+        let name = "queen.example.svc.cluster.local:6632";
         assert_eq!(named_authority(&format!("http://{name}")), Some(name));
         assert_eq!(named_authority(&format!("http://{name}/")), Some(name));
         assert_eq!(named_authority("http://queen"), Some("queen"));

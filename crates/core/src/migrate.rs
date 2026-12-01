@@ -732,9 +732,10 @@ fn lane_paths(
 ///
 /// Carrying it would defeat the change on exactly the documents that motivated
 /// it: every migrated node would pin eight workers regardless of its ceiling,
-/// which for the three graphs we run is 128 parked consumers for caps between
-/// 1.7 and 400 items a second. A caller who genuinely wants a fixed count says
-/// so in the v2 field, `nodes[].concurrency`, which still wins.
+/// which for the three graphs in `tests/testdata/v1_graphs.json` is 128 parked
+/// consumers for caps between 2.5 and 500 items a second. A caller who
+/// genuinely wants a fixed count says so in the v2 field,
+/// `nodes[].concurrency`, which still wins.
 fn lane_concurrency_warning(lanes: &[v1::Lane], node: &str, out: &mut Vec<Problem>) {
     let declared = lanes.iter().map(|l| l.concurrency).max().unwrap_or(0);
     if declared == 0 {

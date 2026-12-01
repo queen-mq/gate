@@ -86,9 +86,9 @@ pub struct GraphDoc {
 
     /// Opt-in per-graph counters stream (§10.3 of the design). Off by default,
     /// on purpose: observability is a thing you switch on, not a thing that runs
-    /// whether or not anyone is looking. Prod, 2026-08-21: v1's always-on
-    /// machinery made ~275,000 "is there work?" calls an hour to move messages
-    /// 963 times.
+    /// whether or not anyone is looking. v1's always-on machinery was measured
+    /// making ~275,000 "is there work?" calls an hour to move messages 963
+    /// times.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counters: Option<Counters>,
 

@@ -48,7 +48,7 @@ onUnmounted(() => { document.body.style.overflow = '' })
   <!-- Every page is drawn in the console's frame: the rail and the band (ConsoleShell). -->
   <template v-else>
     <ConsoleShell>
-      <!-- The Overview takes the dashboard container, as in Queen and Traceflow. -->
+      <!-- The Overview takes the dashboard container, as in Queen. -->
       <div class="view-container" :class="{ dash: $route.meta.nav === 'overview' }">
         <RouterView v-slot="{ Component }">
           <component :is="Component" class="animate-in" />

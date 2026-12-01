@@ -2097,7 +2097,7 @@ async fn a_v1_push_body_still_says_what_an_item_costs() {
 
 /// The product metrics endpoint answers the shape a v1 consumer decodes.
 ///
-/// `GET /v1/apps/{app}/metrics` is what channel-go's `gateEgress` page scrapes
+/// `GET /v1/apps/{app}/metrics` is what a v1 consumer scrapes
 /// (one `Metrics` struct per poll), and a scraper that decodes into a struct
 /// gets a silent ZERO for any field that was renamed — a dashboard then draws a
 /// budget with a cap of nothing rather than failing. So the fields are asserted
@@ -2945,19 +2945,20 @@ async fn a_foreign_path_message_is_acked_and_not_forwarded() {
 /// A path added to a running graph starts at the TAIL of the interior queue it
 /// joins, not at the head of the other paths' backlog.
 ///
-/// # The incident this is the regression test for, 2026-09-02
+/// # The failure this is the regression test for
 ///
-/// `channel-go` redeclared `vrbo` adding a path `reviews` through the terminal
-/// node `partner`, which three other paths already ended at. The new stage read
-/// `partner`'s INTERIOR queue under a brand-new group, and every group Gate
-/// owned was seeded with `All` — so the cursor started at the oldest retained
-/// frame of all 105 partitions: ~19,800 frames belonging to the other three
-/// paths, the oldest twelve days old. Every one of them was foreign, foreign
-/// frames are settled by ack inside the relay transaction, and an ack resolves
-/// by hash against `queen.log_txns`, which the broker purges after
+/// Take a running graph, redeclared with a new path `reviews` through the
+/// terminal node `partner`, where other paths already end. The new stage reads
+/// `partner`'s INTERIOR queue under a brand-new group. Seeded with `All`, as
+/// every group Gate owned once was, its cursor would start at the oldest
+/// retained frame of every partition, among frames that belong to the other
+/// paths. Every one of those is foreign, foreign frames are settled by ack
+/// inside the relay transaction, and an ack resolves by hash against
+/// `queen.log_txns`, which the broker purges after
 /// `GREATEST(dedup_window, completed_retention, 900s)` while retaining the
-/// segments for far longer. So every ack resolved nowhere, every transaction
-/// rolled back, the cursor never moved, and the console blamed the budget.
+/// segments for far longer. So an ack for an old frame resolves nowhere, the
+/// transaction rolls back, the cursor never moves, and the console blames the
+/// budget.
 ///
 /// What is asserted here is the property that makes that impossible: the new
 /// group **never sees** what the other paths left behind (`foreign == 0`, `lag
@@ -3012,7 +3013,7 @@ async fn a_path_added_to_a_running_graph_starts_at_the_tail() {
     // statement about the seed rather than about the clock.
     tokio::time::sleep(Duration::from_secs(5)).await;
 
-    // Phase 2: add `reviews` -> `partner`, exactly the shape of the incident.
+    // Phase 2: add `reviews` -> `partner`, exactly the shape described above.
     doc["nodes"]["reviews"] = json!({ "ingress": true, "budgets": [wide("reviews")] });
     doc["paths"] = json!([
         { "name": "push",    "nodes": ["push",    "partner"] },

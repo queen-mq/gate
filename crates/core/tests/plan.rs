@@ -881,7 +881,7 @@ fn a_node_that_owns_a_user_ingress_still_reads_an_interior_queue_downstream_of_i
     );
 }
 
-/// The 2026-09-02 incident, as a compiled plan.
+/// The failure `Stage::source_is_interior` prevents, as a compiled plan.
 ///
 /// A path added to a running graph through a node three other paths already
 /// terminate at. Its new group on that node's interior queue must start at the
@@ -890,17 +890,17 @@ fn a_node_that_owns_a_user_ingress_still_reads_an_interior_queue_downstream_of_i
 /// mean acking frames whose transaction hashes the broker has long since purged.
 #[test]
 fn a_path_added_through_an_existing_terminal_node_starts_at_the_tail() {
-    let before: GraphDoc = serde_json::from_str(VRBO).expect("parse");
+    let before: GraphDoc = serde_json::from_str(PARTNER).expect("parse");
     let after: GraphDoc =
-        serde_json::from_str(&VRBO.replace(r#""paths": ["#, PATHS_WITH_REVIEWS)).expect("parse");
+        serde_json::from_str(&PARTNER.replace(r#""paths": ["#, PATHS_WITH_REVIEWS)).expect("parse");
 
     let old = compile(&before);
     let new = compile(&after);
     assert_eq!(old.stages.len() + 2, new.stages.len(), "one path, two hops");
 
     let added = new.stage("reviews", "partner").expect("the new hop");
-    assert_eq!(added.source, "gate.channel-go.vrbo.partner.in");
-    assert_eq!(added.group, "gate.channel-go.vrbo.reviews.partner");
+    assert_eq!(added.source, "gate.app.g.partner.in");
+    assert_eq!(added.group, "gate.app.g.reviews.partner");
     assert!(
         added.source_is_interior,
         "the queue holds the other paths' frames and nothing this path can use"
@@ -917,16 +917,16 @@ fn a_path_added_through_an_existing_terminal_node_starts_at_the_tail() {
     }
 }
 
-const VRBO: &str = r#"
+const PARTNER: &str = r#"
 {
-  "application": "channel-go", "graph": "vrbo", "version": 1,
+  "application": "app", "graph": "g", "version": 1,
   "nodes": {
     "push":       { "ingress": true, "budgets": [{ "id": "p", "count": 100, "timeMs": 1000 }] },
     "promotions": { "ingress": true, "budgets": [{ "id": "m", "count": 100, "timeMs": 1000 }] },
     "content":    { "ingress": true, "budgets": [{ "id": "c", "count": 100, "timeMs": 1000 }] },
     "reviews":    { "ingress": true, "budgets": [{ "id": "r", "count": 100, "timeMs": 1000 }] },
     "partner":    { "budgets": [{ "id": "x", "count": 100, "timeMs": 1000 }],
-                    "egress": "channel-go.vrbo.out" }
+                    "egress": "app.g.out" }
   },
   "paths": [
     { "name": "push",       "nodes": ["push",       "partner"] },

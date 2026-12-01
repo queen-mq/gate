@@ -14,7 +14,7 @@ Gate paces your outgoing traffic against limits you declare. Its defining abstra
 per-account rate, a per-listing rate, and a ceiling on the egress IP that counts all of them at
 once. The interesting question is not how to count. It is how those limits **compose**.
 
-[Design](DESIGN_GATE_V2.md) · [Deploy](helm/gate/README.md) · Apache-2.0 · v0.2.1
+[Design](DESIGN_GATE_V2.md) · Apache-2.0 · v0.2.1
 
 <a href="assets/dashboard.png"><img src="assets/dashboard.png" width="560"
   alt="The Gate console, light theme, on the airbnb graph declared below: photos and prices
