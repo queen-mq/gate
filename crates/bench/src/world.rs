@@ -167,6 +167,7 @@ impl Gate {
                     partition: Some(format!("c{}", (i + k) % partitions)),
                     payload: json!({ "at": now_us(), "n": i + k }),
                     transaction_id: None,
+                    headers: None,
                 })
                 .collect();
             match self.queen.queue(queue).push_items(items).await {

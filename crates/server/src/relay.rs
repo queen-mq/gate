@@ -1416,6 +1416,7 @@ fn push_for(st: &StageRuntime, m: &Message, dest: &gate_core::Destination) -> Tx
             m.transaction_id.clone()
         }),
         trace_id: None,
+        headers: None,
     }
 }
 
@@ -1655,11 +1656,13 @@ mod tests {
             trace_id: None,
             data,
             producer_sub: None,
+            headers: None,
             created_at: String::new(),
             partition_id: "pid".into(),
             partition: "p1".into(),
             lease_id: "lease".into(),
             consumer_group: "g".into(),
+            offset: None,
         }
     }
 
@@ -2214,6 +2217,7 @@ mod tests {
             message: String::new(),
             code: None,
             retry_after_seconds: None,
+            body: None,
         };
         assert_eq!(
             cause_of(&Error::Invalid(

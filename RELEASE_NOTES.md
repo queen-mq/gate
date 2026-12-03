@@ -110,6 +110,11 @@ investigate delivery delays.
   off by default, because something has to start Gate again. Leave it off where
   Queen's address often changes, such as with Docker Compose or a headless
   Service.
+- Gate uses the Queen Rust client 2.12.0 (it used 2.7.0). If a stage's handler
+  panics, the client now fails only that batch's messages and the stage goes on.
+  Before, the panic left the batch's lease renewed every few seconds until Gate
+  restarted, so its partition stayed claimed and nothing in it moved. Message
+  headers are still not carried across a relay, as before.
 - Queue history requires counters, enabled automatically by Watch and wizard
   templates.
 - Upgrade every Gate replica before declaring Watch targets. Older builds reject

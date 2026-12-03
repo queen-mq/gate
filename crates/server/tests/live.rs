@@ -1156,6 +1156,7 @@ async fn replaying_the_relays_own_transaction_forwards_nothing_twice() {
         .queen
         .transaction()
         .push_item(queen_mq::TxnPushItem {
+            headers: None,
             queue: out.clone(),
             partition: Some("p0".into()),
             payload: got[0].data.clone(),
@@ -1217,6 +1218,7 @@ async fn a_batch_poisoned_by_a_duplicate_still_settles_every_item() {
         .queue(&out)
         .partition("p0")
         .push_items(vec![queen_mq::PushItem {
+            headers: None,
             queue: out.clone(),
             partition: Some("p0".into()),
             payload: json!({ "n": -1 }),
@@ -1286,6 +1288,7 @@ fn spread(queue: &str, partitions: usize, per: usize) -> Vec<queen_mq::PushItem>
     (0..partitions)
         .flat_map(|p| (0..per).map(move |n| (format!("p{p}"), n)))
         .map(|(p, n)| queen_mq::PushItem {
+            headers: None,
             queue: queue.into(),
             partition: Some(p.clone()),
             payload: json!({ "p": p, "n": n }),
@@ -1459,6 +1462,7 @@ async fn a_bad_partition_does_not_hold_back_the_rest_of_a_watch_claim() {
     h.queen
         .queue(&out)
         .push_items(vec![queen_mq::PushItem {
+            headers: None,
             queue: out.clone(),
             partition: Some("p7".into()),
             payload: json!({ "planted": true }),
@@ -1660,6 +1664,7 @@ async fn the_broker_rolls_back_an_ack_it_does_not_hold() {
     let out = format!("test.rollback.{}.out", h.application);
     let dup = format!("dup-{}", h.application);
     let copy = || queen_mq::TxnPushItem {
+        headers: None,
         queue: out.clone(),
         partition: Some("p0".into()),
         payload: json!({}),
@@ -2257,6 +2262,7 @@ async fn an_item_that_can_never_be_admitted_is_dead_lettered() {
     // The poison at the HEAD of its partition, with ordinary work behind it. The
     // work is what proves the point: it must arrive.
     let mut items = vec![queen_mq::PushItem {
+        headers: None,
         queue: ingress.clone(),
         partition: Some("p0".into()),
         payload: json!({ "w": 500, "n": -1 }),
@@ -2264,6 +2270,7 @@ async fn an_item_that_can_never_be_admitted_is_dead_lettered() {
     }];
     for i in 0..4 {
         items.push(queen_mq::PushItem {
+            headers: None,
             queue: ingress.clone(),
             partition: Some("p0".into()),
             payload: json!({ "w": 1, "n": i }),
@@ -2408,12 +2415,14 @@ async fn an_unstampable_item_never_enters_a_shared_interior_queue() {
         .queue(&left)
         .push_items(vec![
             queen_mq::PushItem {
+                headers: None,
                 queue: left.clone(),
                 partition: Some("p0".into()),
                 payload: json!("cannot carry a path stamp"),
                 transaction_id: None,
             },
             queen_mq::PushItem {
+                headers: None,
                 queue: left.clone(),
                 partition: Some("p0".into()),
                 payload: json!({ "n": 1 }),
@@ -5411,6 +5420,7 @@ async fn a_duplicate_rolls_the_bundle_back_without_naming_itself() {
         .queue(&q)
         .partition("p0")
         .push_items(vec![queen_mq::PushItem {
+            headers: None,
             queue: q.clone(),
             partition: Some("p0".into()),
             payload: json!({ "n": -1 }),
@@ -5423,6 +5433,7 @@ async fn a_duplicate_rolls_the_bundle_back_without_naming_itself() {
     for (i, id) in [None, Some(dup.clone()), None].iter().enumerate() {
         tx = tx
             .push_item(queen_mq::TxnPushItem {
+                headers: None,
                 queue: q.clone(),
                 partition: Some("p0".into()),
                 payload: json!({ "n": i }),
