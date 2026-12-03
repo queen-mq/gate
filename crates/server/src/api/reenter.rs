@@ -201,6 +201,7 @@ async fn reenter(st: &Shared, rt: &std::sync::Arc<GraphRuntime>, body: ReenterBo
             partition: body.partition.clone(),
             payload: item,
             transaction_id: Some(txn.clone()),
+            headers: None,
         }])
         .await
         .map_err(|e| Fail(StatusCode::BAD_GATEWAY, e.to_string()))?;

@@ -267,6 +267,7 @@ async fn push_into(
             partition: partition.clone(),
             payload: item,
             transaction_id: body.txn,
+            headers: None,
         }])
         .await
         .map_err(|e| Fail(StatusCode::BAD_GATEWAY, e.to_string()))?;
