@@ -372,6 +372,7 @@ struct Ctx {
 // happens.
 
 /// What one claimed message is, decided once, in order.
+#[derive(Clone)]
 enum Kind {
     /// Belongs to another path on a shared interior queue: settle it, never
     /// charge it, never forward it.
@@ -380,7 +381,41 @@ enum Kind {
     /// left in place it parks the head of its partition for ever without ever
     /// reaching a DLQ, because a lease that expires charges no retry budget.
     Poison(String),
+    /// Its caller's `_gate.deadline` has passed: nobody waits for the reply any
+    /// more (§6.9). Settled like a foreign message — acked at once, never
+    /// charged, never forwarded — so it neither spends the budget nor holds back
+    /// the partition behind it.
+    Expired,
     Work,
+}
+
+/// How far past `_gate.deadline` an item must be before it is dropped.
+///
+/// The deadline is written by the caller's clock and read by Gate's. Gate
+/// running AHEAD would drop a request its caller still waits for, so the drop
+/// waits out this much skew first. Late by this much, an item is still admitted,
+/// which is only what every item was before deadlines existed.
+pub const DEADLINE_GRACE_MS: i64 = 2_000;
+
+/// Whether the caller that sent this item has given up on it: `_gate.deadline`
+/// (epoch milliseconds, an integer) is more than [`DEADLINE_GRACE_MS`] behind
+/// `now`. No deadline, or one that is not an integer, never expires.
+pub fn past_deadline(data: &Value, now: i64) -> bool {
+    data.get(GATE_META)
+        .and_then(|g| g.get("deadline"))
+        .and_then(Value::as_i64)
+        .is_some_and(|deadline| now > deadline.saturating_add(DEADLINE_GRACE_MS))
+}
+
+/// Re-read the deadlines of the work in `kinds`. A park can outlast a caller's
+/// wait, and what it gave up on meanwhile must not be charged when the budget
+/// frees.
+fn expire(kinds: &mut [Kind], window: &[Message], now: i64) {
+    for (kind, m) in kinds.iter_mut().zip(window) {
+        if matches!(kind, Kind::Work) && past_deadline(&m.data, now) {
+            *kind = Kind::Expired;
+        }
+    }
 }
 
 /// One source partition's share of a claim, in offset order, with what each
@@ -638,6 +673,11 @@ fn classify(st: &StageRuntime, message: &Message) -> Kind {
             st.node.name
         ));
     }
+    // Last, so an item that is malformed still reaches the DLQ, where its
+    // producer can see it, rather than being dropped because it is also late.
+    if past_deadline(&message.data, crate::now_ms()) {
+        return Kind::Expired;
+    }
     Kind::Work
 }
 
@@ -645,32 +685,37 @@ fn classify(st: &StageRuntime, message: &Message) -> Kind {
 async fn admit(ctx: &Ctx, window: &[Message], kinds: &[Kind]) {
     let st = &ctx.st;
     let k = knobs();
-
-    let work: Vec<Message> = window
-        .iter()
-        .zip(kinds)
-        .filter(|(_, k)| matches!(k, Kind::Work))
-        .map(|(m, _)| m.clone())
-        .collect();
-
-    // Nothing of ours in this claim: settle the whole thing and move on.
-    if work.is_empty() {
-        settle(ctx, window, kinds, 0, &Ledger::default()).await;
-        return;
-    }
-
-    let grouped = group(st, &work);
-
-    // A batch that touches no counter at all — every budget of this node has a
-    // `whenOp` that takes none of these ops. Nothing to ask, so nothing to wait
-    // for.
-    if grouped.keys.is_empty() {
-        settle(ctx, window, kinds, work.len(), &Ledger::default()).await;
-        return;
-    }
+    let mut kinds = kinds.to_vec();
 
     let mut parked = Duration::ZERO;
+    // Every pass after the first follows a park, so the deadlines are read
+    // again before anything is charged (§6.9).
     loop {
+        expire(&mut kinds, window, crate::now_ms());
+        let kinds = kinds.as_slice();
+        let work: Vec<Message> = window
+            .iter()
+            .zip(kinds)
+            .filter(|(_, k)| matches!(k, Kind::Work))
+            .map(|(m, _)| m.clone())
+            .collect();
+
+        // Nothing of ours in this claim: settle the whole thing and move on.
+        if work.is_empty() {
+            settle(ctx, window, kinds, 0, &Ledger::default()).await;
+            return;
+        }
+
+        let grouped = group(st, &work);
+
+        // A batch that touches no counter at all — every budget of this node has
+        // a `whenOp` that takes none of these ops. Nothing to ask, so nothing to
+        // wait for.
+        if grouped.keys.is_empty() {
+            settle(ctx, window, kinds, work.len(), &Ledger::default()).await;
+            return;
+        }
+
         let charges = grouped.charges(work.len());
         let attempt = match ctx.budgets.charge(&charges).await {
             Ok(a) => a,
@@ -1349,12 +1394,20 @@ async fn stage_and_commit(ctx: &Ctx, items: &[(&Message, &Kind)], admitted: usiz
     let mut tx = ctx.queen.transaction();
     let mut forwarded = 0u64;
     let mut foreign = 0u64;
+    let mut expired = 0u64;
     let mut cost = 0i64;
     for &(m, kind) in items {
         tx = tx.ack(m);
-        if !matches!(kind, Kind::Work) {
-            foreign += 1;
-            continue;
+        match kind {
+            Kind::Work => {}
+            Kind::Expired => {
+                expired += 1;
+                continue;
+            }
+            Kind::Foreign | Kind::Poison(_) => {
+                foreign += 1;
+                continue;
+            }
         }
         if forwarded as usize >= admitted {
             continue;
@@ -1385,6 +1438,7 @@ async fn stage_and_commit(ctx: &Ctx, items: &[(&Message, &Kind)], admitted: usiz
                 .fetch_add(forwarded, Ordering::Relaxed);
             st.counters.admitted.fetch_add(forwarded, Ordering::Relaxed);
             st.counters.foreign.fetch_add(foreign, Ordering::Relaxed);
+            st.counters.expired.fetch_add(expired, Ordering::Relaxed);
             st.counters.commits.fetch_add(1, Ordering::Relaxed);
             st.counters.add_cost(cost.max(0) as u64);
             st.counters.observe(forwarded, cost.max(0) as u64);
@@ -1429,7 +1483,11 @@ async fn settle_head(ctx: &Ctx, m: &Message, kind: &Kind) -> bool {
     if !matches!(kind, Kind::Work) {
         match ctx.queen.transaction().ack(m).commit().await {
             Ok(_) => {
-                st.counters.foreign.fetch_add(1, Ordering::Relaxed);
+                let counter = match kind {
+                    Kind::Expired => &st.counters.expired,
+                    _ => &st.counters.foreign,
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => tracing::warn!(
                 stage = %st.key(), error = %e,
@@ -1556,6 +1614,15 @@ pub fn stamp(data: &Value, st: &StageRuntime, dest_node: &str) -> Value {
         .and_then(|a| a.as_u64())
     {
         meta["attempt"] = json!(a);
+    }
+    // So does the caller's deadline: a later hop must not spend its own budget
+    // on an item the caller has stopped waiting for either (§6.9).
+    if let Some(d) = data
+        .get(GATE_META)
+        .and_then(|g| g.get("deadline"))
+        .and_then(Value::as_i64)
+    {
+        meta["deadline"] = json!(d);
     }
     // A payload that is not an object cannot carry the stamp. It is forwarded
     // as it is rather than wrapped: wrapping would change the shape the
@@ -2596,5 +2663,193 @@ mod tests {
             st.wedge.read().is_some(),
             "counted at its head, as any failed settle is"
         );
+    }
+
+    // ------------------------------------------------------------ deadlines
+
+    fn with_deadline(deadline: Option<i64>) -> Value {
+        match deadline {
+            Some(d) => json!({ "who": "x", GATE_META: { "deadline": d } }),
+            None => json!({ "who": "x" }),
+        }
+    }
+
+    #[test]
+    fn an_item_past_its_deadline_is_expired() {
+        let st = runtime(vec![budget("b", 10)], 1.0);
+        let long_ago = crate::now_ms() - 60_000;
+        let m = msg("t", with_deadline(Some(long_ago)));
+        assert!(matches!(classify(&st, &m), Kind::Expired));
+    }
+
+    #[test]
+    fn an_item_before_its_deadline_is_work() {
+        let st = runtime(vec![budget("b", 10)], 1.0);
+        let m = msg("t", with_deadline(Some(crate::now_ms() + 15_000)));
+        assert!(matches!(classify(&st, &m), Kind::Work));
+    }
+
+    #[test]
+    fn an_item_without_a_deadline_is_work() {
+        let st = runtime(vec![budget("b", 10)], 1.0);
+        assert!(matches!(
+            classify(&st, &msg("t", with_deadline(None))),
+            Kind::Work
+        ));
+        // Not an integer: read as no deadline, never as an expired one.
+        let odd = json!({ GATE_META: { "deadline": "soon" } });
+        assert!(matches!(classify(&st, &msg("t", odd)), Kind::Work));
+    }
+
+    /// Gate's clock may run ahead of the caller's: a deadline just behind Gate's
+    /// `now` is still inside the grace and is admitted.
+    #[test]
+    fn a_deadline_inside_the_skew_grace_is_still_work() {
+        let now = 1_000_000;
+        let data = with_deadline(Some(now - DEADLINE_GRACE_MS));
+        assert!(!past_deadline(&data, now));
+        assert!(past_deadline(&data, now + 1));
+    }
+
+    /// A park can outlast the caller. What expired while parked is not charged
+    /// when the budget frees.
+    #[test]
+    fn an_item_that_expires_while_parked_is_no_longer_work() {
+        let now = 1_000_000;
+        let window = vec![
+            msg("late", with_deadline(Some(now - DEADLINE_GRACE_MS - 1))),
+            msg("live", with_deadline(Some(now + 10_000))),
+            msg("plain", with_deadline(None)),
+        ];
+        let mut kinds = vec![Kind::Work, Kind::Work, Kind::Foreign];
+        expire(&mut kinds, &window, now);
+        assert!(matches!(
+            kinds.as_slice(),
+            [Kind::Expired, Kind::Work, Kind::Foreign]
+        ));
+    }
+
+    #[test]
+    fn the_deadline_survives_a_hop() {
+        let st = runtime(vec![], 1.0);
+        let out = stamp(&with_deadline(Some(42)), &st, "next");
+        assert_eq!(out[GATE_META]["deadline"], 42);
+        let out = stamp(&with_deadline(None), &st, "next");
+        assert!(out[GATE_META].get("deadline").is_none());
+    }
+
+    /// Enough of a broker for one budgeted lane: a KV `incr` that honours its
+    /// `max`, and a transaction that commits and remembers what it pushed.
+    #[derive(Default)]
+    struct BudgetBroker {
+        counters: std::collections::HashMap<String, i64>,
+        incrs: Vec<i64>,
+        pushed: Vec<String>,
+        transactions: usize,
+    }
+
+    type Budgeted = Arc<parking_lot::Mutex<BudgetBroker>>;
+
+    async fn budget_kv(
+        axum::extract::State(fake): axum::extract::State<Budgeted>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> axum::Json<Value> {
+        let mut b = fake.lock();
+        let mut results = Vec::new();
+        for (i, op) in body["operations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if op["op"] != "incr" {
+                results.push(json!({ "index": i, "op": op["op"] }));
+                continue;
+            }
+            let key = op["key"].as_str().unwrap_or_default().to_string();
+            let delta = op["delta"].as_i64().unwrap_or(0);
+            let max = op["max"].as_i64().unwrap_or(i64::MAX);
+            b.incrs.push(delta);
+            let current = *b.counters.get(&key).unwrap_or(&0);
+            let applied = current + delta <= max;
+            let value = if applied { current + delta } else { current };
+            b.counters.insert(key, value);
+            results.push(json!({ "index": i, "op": "incr", "applied": applied, "value": value }));
+        }
+        axum::Json(json!({ "results": results }))
+    }
+
+    async fn budget_transaction(
+        axum::extract::State(fake): axum::extract::State<Budgeted>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> axum::Json<Value> {
+        let mut b = fake.lock();
+        b.transactions += 1;
+        for op in body["operations"].as_array().into_iter().flatten() {
+            for item in op["items"].as_array().into_iter().flatten() {
+                b.pushed
+                    .extend(item["payload"]["who"].as_str().map(String::from));
+            }
+        }
+        axum::Json(json!({ "transactionId": "t", "success": true, "results": [] }))
+    }
+
+    /// The 2026-12-05 shape: an item its caller abandoned sits in front of a
+    /// live one, in one partition, with room in the window for exactly one.
+    /// Charged as before, the abandoned item would take that room and the live
+    /// one would wait for the next window.
+    #[tokio::test]
+    async fn an_expired_item_ahead_of_a_live_one_spends_none_of_its_budget() {
+        let fake: Budgeted = Arc::default();
+        let router = axum::Router::new()
+            .route("/api/v1/kv", axum::routing::post(budget_kv))
+            .route(
+                "/api/v1/transaction",
+                axum::routing::post(budget_transaction),
+            )
+            .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let config = queen_mq::Config::new(format!(
+            "http://{}",
+            listener.local_addr().expect("address")
+        ));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut st = runtime(vec![budget("b", 1)], 1.0);
+        st.stage.destinations = vec![gate_core::Destination {
+            node: "n".into(),
+            queue: "out".into(),
+            label: "app/g/p/n/out".into(),
+            derive_id: false,
+            requires_stamp: false,
+            terminal: true,
+        }];
+        let queen = Queen::connect(config).expect("connect");
+        let ctx = Ctx {
+            budgets: Budgets::new(queen.clone()),
+            queen,
+            st: Arc::new(st),
+            traces: Arc::new(Traces::default()),
+        };
+        let now = crate::now_ms();
+        let abandoned = json!({ "who": "abandoned", GATE_META: { "deadline": now - 60_000 } });
+        let live = json!({ "who": "live", GATE_META: { "deadline": now + 15_000 } });
+        handle(&ctx, vec![msg("a", abandoned), msg("b", live)]).await;
+
+        let b = fake.lock();
+        assert_eq!(b.incrs, [1], "one incr, for the live item only");
+        assert_eq!(b.counters.values().sum::<i64>(), 1);
+        assert_eq!(b.pushed, ["live"], "the abandoned item is never forwarded");
+        assert_eq!(
+            b.transactions, 1,
+            "both settled at once, in one transaction"
+        );
+        assert_eq!(count(&ctx.st.counters.admitted), 1);
+        assert_eq!(count(&ctx.st.counters.expired), 1);
+        assert_eq!(count(&ctx.st.counters.parked), 0, "nothing waited");
     }
 }

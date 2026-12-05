@@ -34,6 +34,16 @@ investigate delivery delays.
   consumer group, with JavaScript producer and consumer examples and an HTTP
   example when HTTP push is enabled. The guide remains available on the target.
 
+### Admission deadlines
+
+- **A caller that gave up spends no budget.** A push may carry `deadline` (body
+  field on the HTTP door) or `_gate.deadline` (payload, own ingress queue): an
+  integer, epoch milliseconds, when the caller stops waiting. More than 2 s past
+  it, the relay acks the item without charging any budget or forwarding it, and
+  counts it as `expired` beside `admitted`. Checked at claim time and after
+  every park; carried across hops. No deadline: unchanged. The HTTP door refuses
+  a deadline already past (422). See `DESIGN_GATE_V2.md` §6.9.
+
 ### Watch and traffic insights
 
 - **Watch mode.** Relay traffic without applying rate limits or ingress load

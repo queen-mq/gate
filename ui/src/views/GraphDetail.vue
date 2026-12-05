@@ -87,11 +87,12 @@ function counters(node) {
       commits: a.commits + (s.counters?.commits ?? 0),
       duplicates: a.duplicates + (s.counters?.duplicates ?? 0),
       foreign: a.foreign + (s.counters?.foreign ?? 0),
+      expired: a.expired + (s.counters?.expired ?? 0),
       deadlettered: a.deadlettered + (s.counters?.deadlettered ?? 0),
       wedged: a.wedged + (s.counters?.wedged ?? 0),
     }),
     { admitted: 0, deferred: 0, parked: 0, released: 0, forwarded: 0, commits: 0,
-      duplicates: 0, foreign: 0, deadlettered: 0, wedged: 0 },
+      duplicates: 0, foreign: 0, expired: 0, deadlettered: 0, wedged: 0 },
   )
 }
 
@@ -368,6 +369,7 @@ async function remove() {
                 <th class="font-normal pb-1.5">path</th>
                 <th class="font-normal pb-1.5">ceiling</th>
                 <th class="font-normal pb-1.5">admitted</th>
+                <th class="font-normal pb-1.5">expired</th>
                 <th class="font-normal pb-1.5">deferred</th>
                 <th class="font-normal pb-1.5">parked</th>
                 <th class="font-normal pb-1.5">released</th>
@@ -384,6 +386,12 @@ async function remove() {
                 <td class="py-2 font-mono">{{ s.path }}</td>
                 <td class="py-2 tabular-nums text-fg-2">{{ graph.spec?.watch ? '—' : pct(s.share) }}</td>
                 <td class="py-2 tabular-nums text-fg-2">{{ num(s.counters?.admitted) }}</td>
+                <!-- Past the caller's `_gate.deadline`: acked, never charged,
+                     never forwarded. Non-zero means callers gave up waiting. -->
+                <td class="py-2 tabular-nums"
+                    :class="s.counters?.expired ? 'text-warn' : 'text-fg-3'">
+                  {{ num(s.counters?.expired) }}
+                </td>
                 <td class="py-2 tabular-nums text-fg-2">{{ num(s.counters?.deferred) }}</td>
                 <!-- Parked is in-handler, holding the lease; released let the
                      lease lapse. Queen charges no retry budget on lease expiry,

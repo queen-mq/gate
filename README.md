@@ -136,12 +136,20 @@ it can afford to (`GATE_MAX_PARK_MS`), and returns without acking when it cannot
 retry budget on lease expiry, so paced work is never dead-lettered for waiting, and an explicit
 failed ack is reserved for real poison — which is why Gate has a working DLQ again.
 
+**A caller that gave up costs nothing.** A caller that waits a bounded time for a reply sets a
+deadline: `deadline` on the push body, or `_gate.deadline` in a payload it pushes to its own
+ingress queue — an integer, **epoch milliseconds**, the moment it stops waiting. Once Gate's clock is
+more than 2 s past it (the skew grace), the item is acked at once without charging any budget,
+forwarded nowhere, and counted as `expired` beside `admitted`. It is checked when the item is
+claimed and again after every park, and every hop carries it. No deadline, nothing changes.
+See `DESIGN_GATE_V2.md` §6.9.
+
 ## The API
 
 | | |
 |---|---|
 | `PUT \| GET \| DELETE /v1/apps/{app}/graphs/{name}` | The whole document, every time. `200` means validated, provisioned **and** stored, and the response carries the compiled plan: every queue, group, kv key and per-path ceiling. `/targets/{name}` is the same route for a one-node graph. |
-| `POST .../nodes/{node}/push` | Optional front door, off where a node names a queue you own. `partition` is **yours** and passes through unchanged at every hop; `txn` is the coalescing lever. Refuses a cost above `cost.max` (422) and answers **429 with a Retry-After** at the ceiling. |
+| `POST .../nodes/{node}/push` | Optional front door, off where a node names a queue you own. `partition` is **yours** and passes through unchanged at every hop; `txn` is the coalescing lever. Refuses a cost above `cost.max` (422) and answers **429 with a Retry-After** at the ceiling. `deadline` (epoch ms, optional) drops the item unadmitted once its caller has stopped waiting; one already past is refused (422). |
 | `POST .../nodes/{node}/backoff` | The vendor said 429. Gate **spends the node's window** — the counter is written to its ceiling with a TTL of your `Retry-After` — so every path stops through the ordinary refusal path and every parked consumer's wait **is** your deadline. `DELETE` lifts it early. |
 | `POST .../reenter` | The per-item half of the same thing: one item goes back to the ingress of the **first node of its own path**, so it re-pays every budget rather than skipping the ones upstream of where it failed. The attempt rides in the transaction id, so reporting one item twice collapses on the broker's dedup. Bounded by `maxAttempts`. |
 | `GET .../nodes/{node}/eta?path=…` | Two backlogs, kept apart because they have different owners: `waitingForBudget` is Gate holding work back on purpose, `waitingForWorkers` is your own consumers not keeping up. A bound, never a promise. |
