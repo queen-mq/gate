@@ -55,6 +55,9 @@ pub struct StageCounters {
     /// Messages on a shared interior queue that belong to another path: acked,
     /// never charged, never forwarded.
     pub foreign: AtomicU64,
+    /// Items whose caller's `_gate.deadline` had passed: acked, never charged,
+    /// never forwarded, because nobody was waiting for the reply.
+    pub expired: AtomicU64,
     /// Items that could never be admitted (a declared cost above the node's
     /// ceiling), nacked with a reason so they reach the DLQ rather than parking
     /// the head of a partition for ever.
@@ -125,6 +128,7 @@ impl StageCounters {
             "commits": commits,
             "duplicates": g(&self.duplicates),
             "foreign": g(&self.foreign),
+            "expired": g(&self.expired),
             "deadlettered": g(&self.deadlettered),
             "leaked": g(&self.leaked),
             "wedged": g(&self.wedged),

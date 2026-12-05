@@ -57,6 +57,12 @@ pub struct PushBody {
     /// would read a producer's own.
     #[serde(default)]
     pub cost: Option<i64>,
+    /// When the caller stops waiting for this item, in epoch milliseconds.
+    /// Written to `_gate.deadline`; once it is more than
+    /// [`crate::relay::DEADLINE_GRACE_MS`] past, the relay acks the item without
+    /// charging a budget or forwarding it (§6.9). Absent: no deadline.
+    #[serde(default)]
+    pub deadline: Option<i64>,
     #[serde(default)]
     pub payload: Option<Value>,
 }
@@ -202,6 +208,21 @@ async fn push_into(
                 "node": node,
             }),
         );
+        if let Some(deadline) = body.deadline {
+            obj[GATE_META]["deadline"] = json!(deadline);
+        }
+    }
+    // Already past on arrival. Usually a deadline in seconds rather than
+    // milliseconds, which would otherwise drop every item without a word.
+    if crate::relay::past_deadline(&item, crate::now_ms()) {
+        return Err(Fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "deadline {} is already past: it is epoch MILLISECONDS, the moment the caller \
+                 stops waiting for the reply.",
+                body.deadline.unwrap_or_default()
+            ),
+        ));
     }
     // v1's `cost`, written where v2 reads one. A zero or a negative is v1's
     // "use the declared default" and is left alone; anything else lands at the
