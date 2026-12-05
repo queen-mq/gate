@@ -2794,7 +2794,7 @@ mod tests {
         axum::Json(json!({ "transactionId": "t", "success": true, "results": [] }))
     }
 
-    /// The 2026-12-05 shape: an item its caller abandoned sits in front of a
+    /// The head-of-line shape: an item its caller abandoned sits in front of a
     /// live one, in one partition, with room in the window for exactly one.
     /// Charged as before, the abandoned item would take that room and the live
     /// one would wait for the next window.

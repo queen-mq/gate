@@ -925,9 +925,9 @@ rewriting. `attempt` is §16.6; `deadline` is §6.9.
 A caller that waits a bounded time for the reply to its item cannot take the item back when it
 stops waiting: a Queen segment is immutable, and there is no withdraw. Before this rule Gate
 admitted the abandoned item anyway, charged its budget and pushed it on, and the reply reached
-nobody. On a scarce budget that is an outage. On 2026-12-05 a Booking.com account's token-exchange
-budget (30 an hour, one FIFO partition per account) was spent twice on items whose callers had
-timed out and retried, while the live retries queued behind them.
+nobody. On a scarce budget that is an outage. On a budget of a few admissions an hour with one
+FIFO partition, items whose callers had timed out and retried can spend the whole budget while the
+live retries queue behind them.
 
 **The contract.** The caller says when it stops waiting:
 
@@ -956,9 +956,9 @@ spend its own budget on an item an earlier one admitted just in time.
 **Why 2 s of grace.** The deadline is written by the caller's clock and read by Gate's. Gate
 running ahead would drop an item its caller still waits for; Gate running behind only admits a
 little late, which is what every item did before. NTP-synced pods are milliseconds apart, so 2 s
-covers a badly drifting node and is still small beside a caller's wait (15 s for cb-channel-go).
-The abandoned items this rule exists for were minutes to hours late. Not a knob: nobody has needed
-a different value, and a constant is one less thing to get wrong.
+covers a badly drifting node and is still small beside a typical caller's wait (seconds to tens of
+seconds). The abandoned items this rule exists for were minutes to hours late. Not a knob: nobody
+has needed a different value, and a constant is one less thing to get wrong.
 
 **What it does not cover.** An item admitted just before its deadline still runs and replies late:
 the deadline bounds the admission, not the executor. A caller that wants the reply to arrive in
