@@ -917,6 +917,54 @@ about Gate). Carried verbatim by every relay, rewritten per hop. It is **not sig
 verified**: it is trusted because it is written server-side and because writing to an interior
 queue is already admission bypass (§13).
 
+`_gate.deadline` and `_gate.attempt` are the two fields a relay carries forward instead of
+rewriting. `attempt` is §16.6; `deadline` is §6.9.
+
+### 6.9 Admission deadlines: a caller that gave up spends no budget
+
+A caller that waits a bounded time for the reply to its item cannot take the item back when it
+stops waiting: a Queen segment is immutable, and there is no withdraw. Before this rule Gate
+admitted the abandoned item anyway, charged its budget and pushed it on, and the reply reached
+nobody. On a scarce budget that is an outage. On a budget of a few admissions an hour with one
+FIFO partition, items whose callers had timed out and retried can spend the whole budget while the
+live retries queue behind them.
+
+**The contract.** The caller says when it stops waiting:
+
+```json
+"_gate": { "deadline": 1764945015000 }
+```
+
+* `deadline` is an **integer, epoch milliseconds**, absolute (not a duration): the instant after
+  which nobody reads the reply. A caller that waits `W` for a reply sets `now + W`.
+* Through the HTTP front door it is the push body's top-level `deadline`, because the door writes
+  `_gate` itself. A deadline already past on arrival is refused with 422 — usually it is in
+  seconds, and taken as milliseconds it would drop every item without a word.
+* A producer pushing to its own ingress queue writes `_gate.deadline` in the payload.
+* Optional. Absent, or not an integer: no deadline, exactly the behaviour before this rule.
+
+**The check.** An item is expired when `now > deadline + 2000` on Gate's clock. It is read when the
+item is claimed ([`classify`]) and again before every charge that follows a park, because a park
+(up to `GATE_MAX_PARK_MS`, 30 s) can outlast the caller. An expired item is settled like a foreign
+one (§6.7): acked in the same transaction as the rest of the claim, never charged, never forwarded,
+counted as `expired` beside `admitted`. It is settled at once and never paced, so it does not hold
+back the partition behind it: when the live item behind it is refused, the leading expired ones are
+still acked (§6.3, `settle_end`). Poison is decided first, so a malformed item still reaches the DLQ
+even when it is also late. Every hop carries the deadline in the stamp, so a later node does not
+spend its own budget on an item an earlier one admitted just in time.
+
+**Why 2 s of grace.** The deadline is written by the caller's clock and read by Gate's. Gate
+running ahead would drop an item its caller still waits for; Gate running behind only admits a
+little late, which is what every item did before. NTP-synced pods are milliseconds apart, so 2 s
+covers a badly drifting node and is still small beside a typical caller's wait (seconds to tens of
+seconds). The abandoned items this rule exists for were minutes to hours late. Not a knob: nobody
+has needed a different value, and a constant is one less thing to get wrong.
+
+**What it does not cover.** An item admitted just before its deadline still runs and replies late:
+the deadline bounds the admission, not the executor. A caller that wants the reply to arrive in
+time sets the deadline earlier by the time the work itself takes. A re-entered item (§16.6) is
+stamped afresh and carries no deadline.
+
 ---
 
 ## 7. Transaction id derivation
